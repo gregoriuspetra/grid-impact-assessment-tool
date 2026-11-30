@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QScrollArea)
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
@@ -26,7 +26,7 @@ class TutorialPage(QScrollArea):
         header_box = QVBoxLayout()
         self.header = QLabel("📖 Operating Manual & Step-by-Step User Guide")
         self.header.setFont(QFont("Segoe UI", 18, QFont.Bold))
-        self.desc = QLabel("Comprehensive guide for conducting 22-Scenario Grid Impact Studies under Indonesian Grid Code (ESDM No. 20/2020).")
+        self.desc = QLabel("Comprehensive guide for conducting 26-Scenario Grid Impact Studies under Indonesian Grid Code (ESDM No. 20/2020).")
         self.desc.setFont(QFont("Segoe UI", 10))
         header_box.addWidget(self.header)
         header_box.addWidget(self.desc)
@@ -38,13 +38,17 @@ class TutorialPage(QScrollArea):
         self.t_cov = QLabel("1. Software Workflow Overview")
         self.t_cov.setFont(QFont("Segoe UI", 12, QFont.Bold))
         self.b_cov = QLabel(
-            "This software automates statutory 22-scenario grid impact assessment studies for integrating Small Modular Reactors (SMR), "
+            "This software automates statutory 26-scenario grid impact assessment studies for integrating Small Modular Reactors (SMR), "
             "Nuclear Power Plants (PLTN), or large-scale power plants into DIgSILENT PowerFactory grid models.\n\n"
-            "The workflow follows 4 simple sequential steps:\n"
-            "  • Step 1: Project & PFD Setup (Connect PowerFactory & load grid model)\n"
-            "  • Step 2: Universal Grid Mapper (Inspect 5-point auto-detection or manually select elements)\n"
-            "  • Step 3: Visual Dashboard (Inspect High-Voltage transmission charts & Executive Summary)\n"
-            "  • Step 4: Executive PDF Exporter (Export official multi-page report for PLN & ESDM review)"
+            "The 26 scenarios cover:\n"
+            "  • Load Flow (LF-01 to LF-04): With/Without SMR across Peak Load & Low Load.\n"
+            "  • Short Circuit (SC-01 to SC-04): Balanced 3-phase IEC 60909 fault at the PCC Busbar (Tk = 1.0 s thermal rating).\n"
+            "  • Dynamic RMS Stability (DYN-01 to DYN-18): SMR Trip, Multi-Substation Load Rejection, Largest Non-SMR Gen Trip, N-1 Line Fault & Trip, and N-2 Double Line Fault & Trip (120 ms fault clearing time).\n\n"
+            "The workflow follows 4 sequential steps:\n"
+            "  • Step 1: Project & PFD Setup (Connect PowerFactory, activate an installed project, or import a custom .pfd archive)\n"
+            "  • Step 2: Scenario Mapper (Inspect smart auto-detection or configure grid elements, multi-bus loads, N-2 lines, and operation scenarios)\n"
+            "  • Step 3: Visual Dashboard (Inspect High-Voltage transmission charts ≥100 kV, Dynamic Transients, and Executive Summary)\n"
+            "  • Step 4: Executive PDF Report (Export official multi-page PDF report for PLN & ESDM review)"
         )
         self.b_cov.setWordWrap(True)
         self.b_cov.setFont(QFont("Segoe UI", 10))
@@ -55,15 +59,15 @@ class TutorialPage(QScrollArea):
         # Card 2: Step 1 Detailed Guide
         self.card_s1 = QFrame()
         cs1_layout = QVBoxLayout(self.card_s1)
-        self.t_s1 = QLabel("2. Step 1: Project Initialization & PFD Model Setup")
+        self.t_s1 = QLabel("2. Step 1: PowerFactory Environment & Project Setup")
         self.t_s1.setFont(QFont("Segoe UI", 12, QFont.Bold))
         self.b_s1 = QLabel(
             "How to operate Step 1:\n"
-            "  1. Ensure DIgSILENT PowerFactory (2024 / 2023 / 2022) is installed on your computer.\n"
-            "  2. Select an installed PowerFactory project from the dropdown (e.g., '39 Bus New England System' or 'Bangka_150kV_SMR_Integration').\n"
-            "  3. Click '⚡ Activate PowerFactory Project' to load the grid model.\n"
-            "  4. Alternatively, click '📁 Browse & Import .pfd File' to load a custom PowerFactory project file directly.\n"
-            "  5. Verify the Connection Status Banner displays '🟢 Connected to PowerFactory'."
+            "  1. Ensure DIgSILENT PowerFactory (2024 / 2023 / 2022) and Python 3.12 API path are configured (click 'Browse API Folder...' and 'Reconnect API' if needed).\n"
+            "  2. Select an installed PowerFactory project from Section 2 (click '🔄 Refresh Projects' to update the list), then click '✅ Activate Selected Project'.\n"
+            "  3. Or, to load an external archive, click 'Browse .pfd File...' in Section 3 and click 'Load & Import .pfd' to import via PowerFactory ComPfdimport and auto-activate it.\n"
+            "  4. Add SMR Units (Section 4): Select any HV POI busbar (e.g., 150 kV), set how many 50 MW units to add from the built-in PLTN_SMR_50MW.dz template, and click '➕ Add SMR Unit(s)'. Repeat on the same or different HV buses to place multiple SMRs, or remove injected units anytime.\n"
+            "  5. Verify the Active Grid Model Status Summary shows 'Connected to PowerFactory' along with detected buses, generators, and lines."
         )
         self.b_s1.setWordWrap(True)
         self.b_s1.setFont(QFont("Segoe UI", 10))
@@ -71,22 +75,21 @@ class TutorialPage(QScrollArea):
         cs1_layout.addWidget(self.b_s1)
         layout.addWidget(self.card_s1)
 
-        # Card 3: Step 2 Detailed Guide (Auto-Detection Rules)
+        # Card 3: Step 2 Detailed Guide (Auto-Detection Rules & Multi-Select)
         self.card_s2 = QFrame()
         cs2_layout = QVBoxLayout(self.card_s2)
-        self.t_s2 = QLabel("3. Step 2: 5-Point Smart Auto-Detection & Scenario Setup")
+        self.t_s2 = QLabel("3. Step 2: Universal Grid Mapper & 26-Scenario Setup")
         self.t_s2.setFont(QFont("Segoe UI", 12, QFont.Bold))
         self.b_s2 = QLabel(
-            "How 5-Point Auto-Detection works:\n"
-            "  1. SMR Generator Unit: Auto-detects generators containing keywords 'SMR' or 'PLTN'.\n"
-            "  2. Largest Non-SMR Generator: Auto-detects non-SMR generator with highest MW capacity (pgini / sgn).\n"
-            "  3. Biggest Load Substation: Auto-detects load substation with largest MW demand (plini).\n"
-            "  4. Critical Transmission Line: Auto-detects line interconnecting the SMR terminal bus.\n"
-            "  5. Operation Scenarios: Auto-detects native 'Peak Load' ('WBP') and 'Low Load' ('LWBP') scenarios.\n\n"
-            "Manual Override:\n"
-            "  • If any component displays '⚠️ NOT DETECTED (MANUAL FALLBACK)', or if you want to select a specific generator/line, "
-            "simply select your desired element from the dropdown menus.\n"
-            "  • Click '🚀 Execute All 22 Impact Assessment Scenarios' to launch the batch simulation engine."
+            "How Smart Auto-Detection & Manual Configuration work:\n"
+            "  1. SMR Generator Unit(s) (Multi-Select & 1b Contingency Mode): Auto-detects all generators matching 'SMR', 'PLTN', 'Reaktor', 'Thorcon', or injected via PLTN_SMR_50MW.dz. All checked SMR units are toggled Out-of-Service (0 MW) in Without-SMR scenarios. Choose 'Single SMR Unit N-1' or 'Simultaneous Plant Trip' for DYN-01/DYN-02.\n"
+            "  2. PCC Substation Busbar: Auto-detects the HV interconnection busbar across any SMR step-up transformer for Short-Circuit calculations.\n"
+            "  3. Largest Non-SMR Generator: Auto-detects the largest conventional generator (pgini / sgn) for Gen Trip (DYN-11 to DYN-14).\n"
+            "  4. Tripped Load Substation Bus(es) (Multi-Bus Selection): Aggregates all loads per HV substation busbar, prioritizing [Load-Only] substations. You can check one or multiple substations in the dropdown—all ElmLod loads at the selected buses will trip simultaneously at t = 1.00 s while preserving all generators and transmission lines.\n"
+            "  5. Tripped Transmission Line (N-1 & N-2): Primary critical line for N-1 (DYN-07 to DYN-10), plus '5b. Second Tripped Transmission Line' for simultaneous N-2 Double Line Fault & Trip (DYN-15 to DYN-18).\n"
+            "  6. Operation Scenarios & RMS Settings: Auto-detects native 'Peak Load'/'WBP' and 'Low Load'/'LWBP' scenarios (with manual dropdown override or % Load Scaling fallback) and lets you set the Dynamic RMS stop time (tstop).\n\n"
+            "Execution:\n"
+            "  • Click 'Execute All 26 Impact Assessment Scenarios' to run all Load Flow, Short Circuit, and Dynamic RMS simulations and auto-save results to JSON history."
         )
         self.b_s2.setWordWrap(True)
         self.b_s2.setFont(QFont("Segoe UI", 10))
@@ -100,12 +103,11 @@ class TutorialPage(QScrollArea):
         self.t_s3 = QLabel("4. Step 3: Visual Dashboard & Executive Summary")
         self.t_s3.setFont(QFont("Segoe UI", 12, QFont.Bold))
         self.b_s3 = QLabel(
-            "Navigating the Dashboard:\n"
-            "  • Executive Summary Panel: Displays overall compliance score (%) and crisp, high-contrast diagnostic explanations for any Non-Compliant scenarios.\n"
-            "  • Load Flow Tab: Displays Bus Voltages (0.90 – 1.05 p.u.), Active/Reactive Power (P & Q), Transmission Line Loading (≤100%), and Generator Dispatch for High-Voltage Transmission Buses (≥100 kV).\n"
-            "  • Short Circuit Tab: Displays Short-Circuit Power S\"k (MVA), Fault Current I\"k (kA), and Short Circuit Power Ratio (SCR ≥ 3.0).\n"
-            "  • Dynamic RMS Tab: Overlays all 4 contingency trip events (SMR Trip, Gen Trip, Load Trip, Line Trip N-1) together on every dynamic chart (Frequency f(t), Voltage V(t), Active Power P(t), Reactive Power Q(t)).\n"
-            "  • Compliance Matrix Tab: Complete 22-scenario results table."
+            "Navigating the Dashboard (or loading past runs via Saved Assessment History):\n"
+            "  • Master 26-Scenario Compliance Matrix Tab: Complete results table for all 26 scenarios. Click any row to open the detailed PowerFactory calculation summary box.\n"
+            "  • Load Flow Tab: Section 1 shows a 2x2 Comparative Overview across LF-01 to LF-04. Section 2 shows a full-width 4x1 Detailed Element Inspector plotting ALL High-Voltage buses (≥100 kV), bus P/Q powers, all line loadings (≤100%), and all generator outputs.\n"
+            "  • Short Circuit Tab: Full-width 3x1 stacked view of Short-Circuit Power S\"k (MVA), Initial Fault Current I\"k (kA), and Short Circuit Ratio (SCR ≥ 3.0) at the selected PCC busbar.\n"
+            "  • Dynamic RMS Tab: Section 1 shows a 2x2 Comparative Overlay of all 5 primary contingency types (SMR, Gen, Load, N-1 Line, N-2 Lines). Section 2 is a full-width 4x1 Transient Inspector for individual scenarios (DYN-01 to DYN-18) supporting multi-bus curves and transient-phase Frequency Nadir/Peak detection (±2% band)."
         )
         self.b_s3.setWordWrap(True)
         self.b_s3.setFont(QFont("Segoe UI", 10))
@@ -122,8 +124,8 @@ class TutorialPage(QScrollArea):
             "Exporting Official PDF Reports:\n"
             "  1. Click '📄 Export Executive Grid Impact PDF Report'.\n"
             "  2. Choose a save location on your computer.\n"
-            "  3. The exporter will generate a multi-page PDF report featuring active project element names, "
-            "Master 22-Scenario Compliance Matrix, embedded 4-panel visual charts, and technical narratives with clean human-readable text."
+            "  3. The exporter generates a multi-page PDF report featuring active project element names, "
+            "the Master 26-Scenario Compliance Matrix (Load Flow, Short Circuit, Dynamic N-1 & N-2), embedded comparative charts, and technical compliance narratives."
         )
         self.b_s4.setWordWrap(True)
         self.b_s4.setFont(QFont("Segoe UI", 10))

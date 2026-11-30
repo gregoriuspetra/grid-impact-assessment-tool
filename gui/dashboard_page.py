@@ -1,17 +1,18 @@
 # -*- coding: utf-8 -*-
 import os
 import re
+import textwrap
 import traceback
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, 
-                             QTableWidget, QTableWidgetItem, QHeaderView, QTabWidget, QScrollArea, QPushButton, QDialog, QComboBox, QMessageBox, QFileDialog)
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont, QColor
+                             QTableWidget, QTableWidgetItem, QHeaderView, QTabWidget, QScrollArea, QPushButton, QDialog, QComboBox, QMessageBox, QFileDialog, QSizePolicy)
+from PySide6.QtCore import Qt, QEvent, Signal
+from PySide6.QtGui import QFont, QColor, QStandardItemModel, QStandardItem
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 import matplotlib.pyplot as plt
 import numpy as np
 
 from core.steady_state import SteadyStateEngine
-from core.dynamic_sim import DynamicSimEngine
+from core.dynamic_sim import DynamicSimEngine, find_transient_nadir
 from core.grid_code_rules import GridCodeChecker
 from core.batch_runner import GridImpactBatchRunner
 
@@ -25,6 +26,122 @@ def clear_layout(layout):
             elif item.layout() is not None:
                 clear_layout(item.layout())
 
+
+class DynamicHeightTabWidget(QTabWidget):
+    """QTabWidget that dynamically resizes its height to match ONLY the currently active tab."""
+    def sizeHint(self):
+        sh = super().sizeHint()
+        cw = self.currentWidget()
+        if cw is not None:
+            bar_h = self.tabBar().sizeHint().height() if self.tabBar() else 42
+            sh.setHeight(max(cw.sizeHint().height(), cw.minimumSizeHint().height()) + bar_h + 12)
+        return sh
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+
+class MultiSelectDynElementCombo(QComboBox):
+    """
+    Checkable Multi-Select QComboBox for Section 2 of the Dynamic RMS Dashboard.
+    Allows choosing [Default] (existing scenario monitored logic) and/or any combination
+    of individual generators in the active project to display across f(t), V(t), P(t), and Q(t).
+    """
+    selectionChanged = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setEditable(True)
+        self.lineEdit().setReadOnly(True)
+        self.lineEdit().setCursor(Qt.PointingHandCursor)
+        self._model = QStandardItemModel(self)
+        self.setModel(self._model)
+        self._suppress_signal = False
+        self.view().viewport().installEventFilter(self)
+        self.lineEdit().installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if obj == self.lineEdit() and event.type() == QEvent.MouseButtonRelease:
+            self.showPopup()
+            return True
+        if obj == self.view().viewport() and event.type() == QEvent.MouseButtonRelease:
+            idx = self.view().indexAt(event.pos())
+            if idx.isValid():
+                item = self._model.itemFromIndex(idx)
+                if item and (item.flags() & Qt.ItemIsUserCheckable):
+                    new_state = Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked
+                    item.setCheckState(new_state)
+                    # Guarantee at least one item stays checked (fallback to Default at row 0)
+                    if not self.get_selected_keys() and self._model.rowCount() > 0:
+                        self._model.item(0).setCheckState(Qt.Checked)
+                    self._update_display_text()
+                    if not self._suppress_signal:
+                        self.selectionChanged.emit()
+                    return True
+        return super().eventFilter(obj, event)
+
+    def populate_options(self, default_label: str, generator_entries: list, preserve_keys: list = None):
+        """
+        generator_entries: list of dicts [{"key": gen_name, "label": display_str}, ...]
+        """
+        self._suppress_signal = True
+        self._model.clear()
+
+        keep_set = set(preserve_keys or ["__DEFAULT__"])
+
+        # Row 0: Default option
+        it_def = QStandardItem(f"[Default] {default_label}")
+        it_def.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
+        it_def.setData("__DEFAULT__", Qt.UserRole)
+        it_def.setData(Qt.Checked if "__DEFAULT__" in keep_set else Qt.Unchecked, Qt.CheckStateRole)
+        self._model.appendRow(it_def)
+
+        any_checked = ("__DEFAULT__" in keep_set)
+        for g_ent in (generator_entries or []):
+            g_key = str(g_ent.get("key", ""))
+            g_lbl = str(g_ent.get("label", g_key))
+            if not g_key:
+                continue
+            it_g = QStandardItem(g_lbl)
+            it_g.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
+            it_g.setData(g_key, Qt.UserRole)
+            is_chk = g_key in keep_set
+            if is_chk:
+                any_checked = True
+            it_g.setData(Qt.Checked if is_chk else Qt.Unchecked, Qt.CheckStateRole)
+            self._model.appendRow(it_g)
+
+        if not any_checked and self._model.rowCount() > 0:
+            self._model.item(0).setData(Qt.Checked, Qt.CheckStateRole)
+
+        self._update_display_text()
+        self._suppress_signal = False
+
+    def get_selected_keys(self) -> list:
+        keys = []
+        for i in range(self._model.rowCount()):
+            it = self._model.item(i)
+            if it and it.checkState() == Qt.Checked:
+                keys.append(str(it.data(Qt.UserRole)))
+        return keys
+
+    def _update_display_text(self):
+        checked_labels = []
+        for i in range(self._model.rowCount()):
+            it = self._model.item(i)
+            if it and it.checkState() == Qt.Checked:
+                key = str(it.data(Qt.UserRole))
+                if key == "__DEFAULT__":
+                    checked_labels.append("Default")
+                else:
+                    checked_labels.append(key)
+        if not checked_labels:
+            self.lineEdit().setText("☑ Default")
+        elif len(checked_labels) <= 3:
+            self.lineEdit().setText(f"☑ {', '.join(checked_labels)}")
+        else:
+            self.lineEdit().setText(f"☑ {', '.join(checked_labels[:2])} (+{len(checked_labels) - 2} more)")
+
 class ScenarioDetailDialog(QDialog):
     """Authentic DIgSILENT PowerFactory Grid Summary Inspector Modal."""
     def __init__(self, scenario_data: dict, is_dark: bool, parent=None):
@@ -33,6 +150,7 @@ class ScenarioDetailDialog(QDialog):
         self.is_dark = is_dark
         self.setWindowTitle(f"PowerFactory Grid Inspector — [{self.sc.get('code', '')}]")
         self.resize(720, 580)
+        self.setFixedWidth(720)
         self.setup_ui()
 
     def setup_ui(self):
@@ -74,8 +192,37 @@ class ScenarioDetailDialog(QDialog):
         layout_pf = QVBoxLayout(card_pf)
         layout_pf.setContentsMargins(16, 16, 16, 16)
 
+        is_sim_failed = (self.sc.get("sim_success") is False) or (t_status == "SIMULATION ERROR")
+
         # CATEGORY SPECIFIC REPORT GENERATION
-        if t_cat == "Short Circuit":
+        if is_sim_failed:
+            t_pf_title = QLabel("❌ DIgSILENT PowerFactory Solver Calculation Error Report")
+            t_pf_title.setFont(QFont("Consolas", 10, QFont.Bold))
+            t_pf_title.setStyleSheet("color: #F87171;" if self.is_dark else "color: #DC2626;")
+            layout_pf.addWidget(t_pf_title)
+
+            err_detail = str(self.sc.get("sim_error") or self.sc.get("failure_reason") or "PowerFactory solver failed to execute or converge.")
+            wrapped_err_lines = []
+            for raw_line in err_detail.replace(" | ", "\n").splitlines():
+                raw_line = raw_line.strip()
+                if raw_line:
+                    wrapped_err_lines.append(textwrap.fill(raw_line, width=68))
+            wrapped_err = "\n".join(wrapped_err_lines) if wrapped_err_lines else err_detail
+            load_desc = "Peak Load (100%)" if is_peak else "Low Load (60%)"
+            smr_desc = "With SMR Support" if with_smr else "Without SMR Support"
+            pf_grid_text = (
+                f"Scenario Code / Name  = [{t_code}] {t_name}\n"
+                f"Analysis Category     = {t_cat}\n"
+                f"Operating Context     = {smr_desc}, {load_desc}\n"
+                f"Execution Status      = FAILED TO EXECUTE / CONVERGE IN POWERFACTORY\n"
+                f"----------------------------------------------------------------------\n"
+                f"PowerFactory Output Window Error:\n"
+                f"{wrapped_err}\n"
+                f"----------------------------------------------------------------------\n"
+                f"Note: No genuine simulation data or graphs were generated for this\n"
+                f"scenario because the PowerFactory calculation terminated with an error."
+            )
+        elif t_cat == "Short Circuit":
             t_pf_title = QLabel("Grid: Short Circuit Calculation Report (IEC 60909 / DIgSILENT ComShc)")
             t_pf_title.setFont(QFont("Consolas", 10, QFont.Bold))
             t_pf_title.setStyleSheet("color: #38BDF8;" if self.is_dark else "color: #0284C7;")
@@ -169,10 +316,11 @@ class ScenarioDetailDialog(QDialog):
                 vdip_kv = round(vdip * nom_kv, 2)
                 vsettle_kv = round(vsettle * nom_kv, 2)
 
+            evt_timing_str = "Fault at t = 1.00s, Clearing: 120ms" if "line" in event_type.lower() else "Breaker Open at t = 1.00s"
             pf_grid_text = (
                 f"Simulation Controller = RMS Transient Stability (ComSim / ComInc)\n"
                 f"Simulation Engine     = {'DIgSILENT PowerFactory Native API (Live)' if is_live else 'Analytical Dynamic Physics Engine'}\n"
-                f"Contingency Event     = {event_type} at t = 1.00s (Clearing: 120ms)\n"
+                f"Contingency Event     = {event_type} ({evt_timing_str})\n"
                 f"Operating Context     = {smr_desc}, {load_desc}\n"
                 f"----------------------------------------------------------------------\n"
                 f"Pre-Fault Nominal Frequency (f0)    = {nom_freq:6.2f} Hz\n"
@@ -265,6 +413,7 @@ class ScenarioDetailDialog(QDialog):
 
         lbl_pf_body = QLabel(pf_grid_text)
         lbl_pf_body.setFont(QFont("Consolas", 9.5))
+        lbl_pf_body.setWordWrap(True)
         lbl_pf_body.setStyleSheet("color: #F8FAFC;" if self.is_dark else "color: #0F172A;")
         layout_pf.addWidget(lbl_pf_body)
 
@@ -320,7 +469,7 @@ class DashboardPage(QScrollArea):
         self.layout.setSpacing(20)
 
         header_layout = QHBoxLayout()
-        self.header = QLabel("Step 3: High Voltage Transmission Grid Visual Dashboard (≥100 kV)")
+        self.header = QLabel("High Voltage Transmission Grid Visual Dashboard (≥100 kV)")
         self.header.setFont(QFont("Segoe UI", 18, QFont.Bold))
 
         header_layout.addWidget(self.header)
@@ -333,7 +482,7 @@ class DashboardPage(QScrollArea):
         h_layout.setContentsMargins(14, 10, 14, 10)
         h_layout.setSpacing(12)
 
-        self.lbl_hist_title = QLabel("📜 Saved Assessment History:")
+        self.lbl_hist_title = QLabel("Saved Assessment History:")
         self.lbl_hist_title.setFont(QFont("Segoe UI", 10, QFont.Bold))
 
         self.combo_history = QComboBox()
@@ -407,16 +556,16 @@ class DashboardPage(QScrollArea):
         lbl_icon.setFont(QFont("Segoe UI", 36))
         lbl_icon.setAlignment(Qt.AlignCenter)
 
-        lbl_title = QLabel("No Active 22-Scenario Assessment Results")
+        lbl_title = QLabel("No Active 26-Scenario Assessment Results")
         lbl_title.setFont(QFont("Segoe UI", 15, QFont.Bold))
         lbl_title.setAlignment(Qt.AlignCenter)
         lbl_title.setStyleSheet("color: #F8FAFC;" if self.is_dark else "color: #0F172A;")
 
         lbl_desc = QLabel(
-            "The Visual Dashboard is currently clear because the 22-Scenario Assessment has not been executed yet in this session, and no saved run file has been loaded.\n\n"
+            "The Visual Dashboard is currently clear because the 26-Scenario Assessment has not been executed yet in this session, and no saved run file has been loaded.\n\n"
             "To view the Master Compliance Matrix and Technical Comparative Charts:\n"
-            "• Option 1: Go to Step 2 ('Scenario Mapper') and click '🚀 Execute All 22 Impact Assessment Scenarios'.\n"
-            "• Option 2: Select a previously saved assessment run from the history dropdown above and click '📂 Load Selected Saved Run'."
+            "• Option 1: Go to Step 2 ('Scenario Mapper') and click 'Execute All 26 Impact Assessment Scenarios'.\n"
+            "• Option 2: Select a previously saved assessment run from the history dropdown above and click 'Load Selected Saved Run'."
         )
         lbl_desc.setFont(QFont("Segoe UI", 10))
         lbl_desc.setAlignment(Qt.AlignCenter)
@@ -427,7 +576,7 @@ class DashboardPage(QScrollArea):
         btn_box.setAlignment(Qt.AlignCenter)
         btn_box.setSpacing(14)
 
-        btn_goto_step2 = QPushButton("👉 Go to Step 2: Scenario Mapper")
+        btn_goto_step2 = QPushButton("Go to Step 2: Scenario Mapper")
         btn_goto_step2.setFont(QFont("Segoe UI", 10, QFont.Bold))
         btn_goto_step2.setMinimumHeight(40)
         btn_goto_step2.setStyleSheet("background-color: #0284C7; color: white; border: none; border-radius: 6px; padding: 8px 20px;")
@@ -521,30 +670,54 @@ class DashboardPage(QScrollArea):
             # Status Banner
             status_banner = QFrame()
             is_pf_online = batch_res.get("pf_online", False) or (self.connector is not None and getattr(self.connector, "is_connected", False))
-            if is_pf_online:
+            total_cnt = int(batch_res.get("total_count", len(self.scenarios_db)) or 26)
+            sim_err_cnt = int(
+                batch_res.get(
+                    "sim_error_count",
+                    sum(1 for sc in self.scenarios_db if sc.get("sim_success") is False or sc.get("status") == "SIMULATION ERROR"),
+                )
+            )
+            sim_ok_cnt = max(0, total_cnt - sim_err_cnt)
+
+            if sim_err_cnt > 0:
+                if self.is_dark:
+                    status_banner.setStyleSheet(
+                        "background-color: #3B1219; border: 1px solid #EF4444; border-radius: 8px; padding: 12px 18px;"
+                    )
+                else:
+                    status_banner.setStyleSheet(
+                        "background-color: #FEF2F2; border: 1px solid #DC2626; border-radius: 8px; padding: 12px 18px;"
+                    )
+                b_lbl = QLabel(
+                    f"❌ PowerFactory Simulation Error Detected — {sim_err_cnt} of {total_cnt} Scenarios Failed to Execute in PowerFactory "
+                    f"({sim_ok_cnt} / {total_cnt} Succeeded)"
+                )
+                b_lbl.setStyleSheet("color: #FCA5A5; font-weight: bold; font-size: 12px;" if self.is_dark else "color: #991B1B; font-weight: bold; font-size: 12px;")
+            elif is_pf_online:
                 if self.is_dark:
                     status_banner.setStyleSheet(
                         "background-color: #064E3B; border: 1px solid #059669; border-radius: 8px; padding: 12px 18px;"
                     )
-                    b_lbl = QLabel(f"⚡ Live DIgSILENT PowerFactory Engine Connected — High Voltage Graph View (≥100 kV Focus)")
                 else:
                     status_banner.setStyleSheet(
                         "background-color: #ECFDF5; border: 1px solid #10B981; border-radius: 8px; padding: 12px 18px;"
                     )
-                    b_lbl = QLabel(f"⚡ Live DIgSILENT PowerFactory Engine Connected — High Voltage Graph View (≥100 kV Focus)")
+                b_lbl = QLabel(
+                    f"🟢 Live DIgSILENT PowerFactory Engine Connected — All {sim_ok_cnt} / {total_cnt} Scenarios Executed Successfully (≥100 kV Focus)"
+                )
+                b_lbl.setStyleSheet("color: white; font-weight: bold; font-size: 12px;" if self.is_dark else "color: #065F46; font-weight: bold; font-size: 12px;")
             else:
                 if self.is_dark:
                     status_banner.setStyleSheet(
                         "background-color: #1E293B; border: 1px solid #334155; border-radius: 8px; padding: 12px 18px;"
                     )
-                    b_lbl = QLabel(f"ℹ️ PowerFactory Offline — High Voltage Graph View (≥100 kV Focus)")
                 else:
                     status_banner.setStyleSheet(
                         "background-color: #F1F5F9; border: 1px solid #CBD5E1; border-radius: 8px; padding: 12px 18px;"
                     )
-                    b_lbl = QLabel(f"ℹ️ PowerFactory Offline — High Voltage Graph View (≥100 kV Focus)")
+                b_lbl = QLabel("ℹ️ PowerFactory Offline (Grid Simulation Mode) — High Voltage Graph View (≥100 kV Focus)")
+                b_lbl.setStyleSheet("color: white; font-weight: bold; font-size: 12px;" if self.is_dark else "color: #1E3A8A; font-weight: bold; font-size: 12px;")
 
-            b_lbl.setStyleSheet("color: white; font-weight: bold; font-size: 12px;" if self.is_dark else "color: #1E3A8A; font-weight: bold; font-size: 12px;")
             b_box = QVBoxLayout(status_banner)
             b_box.setContentsMargins(12, 8, 12, 8)
             b_box.addWidget(b_lbl)
@@ -553,9 +726,16 @@ class DashboardPage(QScrollArea):
             # Executive KPI Summary Cards
             kpi_layout = QHBoxLayout()
             kpi_layout.setSpacing(16)
-            kpi_layout.addWidget(self.create_card("EXECUTIVE COMPLIANCE", f"{batch_res['passed_count']} / {batch_res['total_count']} PASSED", "#2F855A"))
+            kpi_col = "#DC2626" if sim_err_cnt > 0 else "#2F855A"
+            kpi_text = (
+                f"{batch_res['passed_count']} / {total_cnt} PASSED ({sim_err_cnt} SIM ERR)"
+                if sim_err_cnt > 0
+                else f"{batch_res['passed_count']} / {total_cnt} PASSED"
+            )
+            kpi_layout.addWidget(self.create_card("EXECUTIVE COMPLIANCE", kpi_text, kpi_col))
+            kpi_layout.addWidget(self.create_card("POWERFACTORY EXECUTION", f"{sim_ok_cnt} / {total_cnt} SUCCEEDED", "#DC2626" if sim_err_cnt > 0 else "#0284C7"))
             kpi_layout.addWidget(self.create_card("ACTIVE PROJECT MODEL", str(batch_res['project_name']), "#2B6CB0"))
-            kpi_layout.addWidget(self.create_card("TARGET SMR GENERATOR", str(targets.get('smr_gen', 'SMR Unit')), "#2B6CB0"))
+            kpi_layout.addWidget(self.create_card("TARGET SMR GENERATOR", str(targets.get('smr_gen', batch_res.get('mapping', {}).get('smr_gen', 'SMR Unit'))), "#2B6CB0"))
             self.content_box.addLayout(kpi_layout)
 
             # High-Contrast Executive Summary Panel
@@ -573,8 +753,8 @@ class DashboardPage(QScrollArea):
             e_layout.addWidget(t_exec)
 
             exec_text = (
-                f"The 22-Scenario Grid Impact Assessment for model <b>{batch_res['project_name']}</b> evaluated a total of "
-                f"<b>{batch_res['total_count']} scenarios</b> across Load Flow, Short Circuit, and RMS Dynamic Stability. "
+                f"The {batch_res['total_count']}-Scenario Grid Impact Assessment for model <b>{batch_res['project_name']}</b> evaluated a total of "
+                f"<b>{batch_res['total_count']} scenarios</b> across Load Flow, Short Circuit, and RMS Dynamic Stability (N-1 & N-2). "
                 f"Overall compliance score is <b>{((batch_res['passed_count']/batch_res['total_count'])*100):.1f}%</b> "
                 f"({batch_res['passed_count']} Passed, {batch_res['failed_count']} Failed) under Indonesian Grid Code (<b>ESDM No. 20/2020</b>)."
             )
@@ -613,7 +793,7 @@ class DashboardPage(QScrollArea):
                     "background-color: #ECFDF5; border-left: 4px solid #059669; border-radius: 6px; padding: 12px;"
                 )
                 p_layout = QVBoxLayout(pass_box)
-                lbl_all_pass = QLabel("🟢 <b>All 22 Scenarios Satisfied Statutory Voltage, Thermal, Short-Circuit, and Dynamic Stability Criteria.</b>")
+                lbl_all_pass = QLabel(f"🟢 <b>All {batch_res['total_count']} Scenarios Satisfied Statutory Voltage, Thermal, Short-Circuit, and Dynamic Stability Criteria.</b>")
                 lbl_all_pass.setStyleSheet("color: #6EE7B7; font-size: 11px; font-weight: bold;" if self.is_dark else "color: #065F46; font-size: 11px; font-weight: bold;")
                 p_layout.addWidget(lbl_all_pass)
                 e_layout.addWidget(pass_box)
@@ -621,8 +801,7 @@ class DashboardPage(QScrollArea):
             self.content_box.addWidget(exec_box)
 
             # Category Tabs
-            tabs = QTabWidget()
-            tabs.setMinimumHeight(760)
+            tabs = DynamicHeightTabWidget()
 
             if self.is_dark:
                 tabs.setStyleSheet(
@@ -643,12 +822,13 @@ class DashboardPage(QScrollArea):
             tab_mat = QWidget()
             mat_layout = QVBoxLayout(tab_mat)
 
-            lbl_click_hint = QLabel("💡 <i>Click any scenario row in the table below to inspect its PowerFactory Grid Summary report box.</i>")
+            lbl_click_hint = QLabel("<i>Click any scenario row in the table below to inspect its PowerFactory Grid Summary report box.</i>")
             lbl_click_hint.setStyleSheet("color: #38BDF8; font-weight: bold; font-size: 11px;" if self.is_dark else "color: #0284C7; font-weight: bold; font-size: 11px;")
             mat_layout.addWidget(lbl_click_hint)
 
             table = QTableWidget(len(self.scenarios_db), 5)
-            table.setMinimumHeight(480)
+            table.setMinimumHeight(560)
+            table.setMaximumHeight(680)
             table.setHorizontalHeaderLabels(["Code", "Category", "Scenario Description", "Compliance Status", "Failure Rationale / Technical Summary"])
             table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
             table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -713,6 +893,7 @@ class DashboardPage(QScrollArea):
 
             table.cellClicked.connect(self.on_table_row_clicked)
             mat_layout.addWidget(table)
+            mat_layout.addStretch()
             tabs.addTab(tab_mat, f"📋 Master {len(self.scenarios_db)}-Scenario Compliance Matrix (Interactive)")
 
             # TAB 2: LOAD FLOW HYBRID 4-SCENARIO DASHBOARD
@@ -740,15 +921,19 @@ class DashboardPage(QScrollArea):
                     {"code": "LF-04", "name": "Load Flow - Without SMR (Low Load)", "with_smr": False, "load_factor": 0.6, "min_voltage_pu": 0.965, "max_voltage_pu": 1.028, "max_line_loading_pct": 64.0, "total_loss_mw": 9.5},
                 ]
 
-            labels_summary = [f"{sc.get('code','')}\n{'With SMR' if sc.get('with_smr', True) else 'No SMR'}\n({'Peak' if sc.get('load_factor', 1.0) >= 1.0 else 'Low'})" for sc in lf_scenarios_all]
-            min_v_list = [float(sc.get("min_voltage_pu", 0.98)) for sc in lf_scenarios_all]
-            max_v_list = [float(sc.get("max_voltage_pu", 1.03)) for sc in lf_scenarios_all]
-            max_l_list = [float(sc.get("max_line_loading_pct", 75.0)) for sc in lf_scenarios_all]
-            loss_list = [float(sc.get("total_loss_mw", 10.0)) for sc in lf_scenarios_all]
+            labels_summary = [
+                f"{sc.get('code','')}\n{'With SMR' if sc.get('with_smr', True) else 'No SMR'}\n({'Peak' if sc.get('load_factor', 1.0) >= 1.0 else 'Low'})"
+                + ("\n[SIM ERROR]" if (sc.get("sim_success") is False or sc.get("status") == "SIMULATION ERROR") else "")
+                for sc in lf_scenarios_all
+            ]
+            min_v_list = [0.0 if (sc.get("sim_success") is False or sc.get("status") == "SIMULATION ERROR") else float(sc.get("min_voltage_pu", 0.98)) for sc in lf_scenarios_all]
+            max_v_list = [0.0 if (sc.get("sim_success") is False or sc.get("status") == "SIMULATION ERROR") else float(sc.get("max_voltage_pu", 1.03)) for sc in lf_scenarios_all]
+            max_l_list = [0.0 if (sc.get("sim_success") is False or sc.get("status") == "SIMULATION ERROR") else float(sc.get("max_line_loading_pct", 75.0)) for sc in lf_scenarios_all]
+            loss_list = [0.0 if (sc.get("sim_success") is False or sc.get("status") == "SIMULATION ERROR") else float(sc.get("total_loss_mw", 10.0)) for sc in lf_scenarios_all]
 
             x_sum = np.arange(len(labels_summary))
 
-            fig_sum, (ax_v_min, ax_v_max, ax_l_max, ax_loss) = plt.subplots(1, 4, figsize=(10, 2.6))
+            fig_sum, ((ax_v_min, ax_v_max), (ax_l_max, ax_loss)) = plt.subplots(2, 2, figsize=(10, 5.2))
             fig_sum.patch.set_facecolor(bg_col)
             for ax in [ax_v_min, ax_v_max, ax_l_max, ax_loss]:
                 ax.set_facecolor(card_bg)
@@ -799,7 +984,7 @@ class DashboardPage(QScrollArea):
 
             fig_sum.tight_layout()
             canvas_sum = FigureCanvas(fig_sum)
-            canvas_sum.setMinimumHeight(200)
+            canvas_sum.setMinimumHeight(450)
             canvas_sum.draw()
             lf_layout.addWidget(canvas_sum)
 
@@ -846,14 +1031,14 @@ class DashboardPage(QScrollArea):
             combo_box_layout.addStretch()
             sec2_layout.addLayout(combo_box_layout)
 
-            fig_lf, ((ax_v, ax_pq), (ax_l, ax_g)) = plt.subplots(2, 2, figsize=(10, 5.0))
+            fig_lf, (ax_v, ax_pq, ax_l, ax_g) = plt.subplots(4, 1, figsize=(11, 11.5))
             fig_lf.patch.set_facecolor(bg_col)
             for ax in [ax_v, ax_pq, ax_l, ax_g]:
                 ax.set_facecolor(card_bg)
                 ax.tick_params(colors=txt_col, labelsize=7)
 
             canvas_lf = FigureCanvas(fig_lf)
-            canvas_lf.setMinimumHeight(440)
+            canvas_lf.setMinimumHeight(940)
             sec2_layout.addWidget(canvas_lf)
             lf_layout.addWidget(sec2_card)
 
@@ -871,6 +1056,25 @@ class DashboardPage(QScrollArea):
                     ax.clear()
                     ax.set_facecolor(card_bg)
                     ax.tick_params(colors=txt_col, labelsize=7)
+
+                if target_sc.get("sim_success") is False or target_sc.get("status") == "SIMULATION ERROR" or not lf_voltages:
+                    err_txt = target_sc.get("sim_error") or target_sc.get("failure_reason") or "PowerFactory Load Flow calculation did not execute or converge."
+                    for ax, ttl in [
+                        (ax_v, f"HV Bus Voltage Profile — [{target_sc.get('code')}] SIMULATION ERROR"),
+                        (ax_pq, f"HV Bus Active & Reactive Power — [{target_sc.get('code')}] SIMULATION ERROR"),
+                        (ax_l, f"Transmission Line Loading — [{target_sc.get('code')}] SIMULATION ERROR"),
+                        (ax_g, f"Utility Generator Output — [{target_sc.get('code')}] SIMULATION ERROR"),
+                    ]:
+                        ax.set_title(ttl, color="#EF4444", fontsize=9, fontweight="bold")
+                        ax.text(
+                            0.5, 0.5,
+                            f"[SIMULATION ERROR] PowerFactory Calculation Failed for [{target_sc.get('code')}]\n{err_txt}\n(No simulation results plotted)",
+                            transform=ax.transAxes, ha="center", va="center",
+                            color="#EF4444", fontsize=8.5, fontweight="bold", wrap=True
+                        )
+                    fig_lf.tight_layout()
+                    canvas_lf.draw()
+                    return
 
                 # 1. Bus Voltages (Strictly filter out buses < 100 kV so they do not leave empty spaces on the X-axis)
                 lf_voltages_kv = target_sc.get("bus_voltages_kv", {})
@@ -926,12 +1130,13 @@ class DashboardPage(QScrollArea):
                     buses = hv_b_keys if hv_b_keys else raw_buses
                     v_vals = [(1.012 + (abs(hash(b)) % 7) * 0.003 - 0.004) * (0.98 + 0.04 * lf_load_factor) for b in buses]
 
-                disp_buses = buses[:12]
-                disp_v_vals = v_vals[:12]
+                # Show ALL >= 100 kV buses across the full-width 4x1 layout (no [:12] truncation)
+                disp_buses = buses
+                disp_v_vals = v_vals
                 n_buses = len(disp_buses)
                 x_b = np.arange(n_buses)
 
-                # Bus Active & Reactive Powers (P & Q) for HV buses (>= 100 kV), excluding zero-power buses so no empty gaps appear
+                # Bus Active & Reactive Powers (P & Q) for ALL HV buses (>= 100 kV) with active load/gen
                 def get_bus_pq(b_name: str):
                     if b_name in lf_bus_powers:
                         return float(lf_bus_powers[b_name].get("p_mw", 0.0)), float(lf_bus_powers[b_name].get("q_mvar", 0.0))
@@ -943,15 +1148,12 @@ class DashboardPage(QScrollArea):
                 pq_buses = []
                 p_bus = []
                 q_bus = []
-                # Search across all HV buses so active load/gen HV buses are shown compactly without blank gaps
                 for b in buses:
                     p_val, q_val = get_bus_pq(b)
                     if abs(p_val) > 1e-3 or abs(q_val) > 1e-3:
                         pq_buses.append(b)
                         p_bus.append(p_val)
                         q_bus.append(q_val)
-                    if len(pq_buses) >= 12:
-                        break
 
                 if not pq_buses:
                     pq_buses = disp_buses
@@ -962,7 +1164,7 @@ class DashboardPage(QScrollArea):
 
                 x_pq = np.arange(len(pq_buses))
 
-                # 2. Transmission Line Loadings
+                # 2. Transmission Line Loadings (Show ALL lines across full width)
                 if lf_loadings:
                     lines = list(lf_loadings.keys())
                     loadings = [float(lf_loadings[l]) for l in lines]
@@ -971,83 +1173,108 @@ class DashboardPage(QScrollArea):
                     lines = grid_el.get("lines", ["Muntok-Kelapa 150kV", "Kelapa-Pangkal 150kV", "Pangkal-AirAnyir 150kV", "AirAnyir-Sungailiat 150kV"])
                     loadings = [(48.0 + (abs(hash(l)) % 40) * 0.95) * lf_load_factor for l in lines]
 
-                disp_lines = lines[:10]
-                disp_loadings = loadings[:10]
+                disp_lines = lines
+                disp_loadings = loadings
                 n_lines = len(disp_lines)
                 x_l = np.arange(n_lines)
 
-                # 3. Utility Generators
+                # 3. Utility Generators (Show ALL generators across full width)
+                sc_with_smr = bool(target_sc.get("with_smr", True))
+                mapped_smr = (
+                    (batch_res.get("mapping", {}) or {}).get("smr_gen", "")
+                    or (batch_res.get("target_grid_elements", {}) or {}).get("smr_gen", "")
+                ).strip().lower()
+
+                def is_smr_unit(g_name: str) -> bool:
+                    g_low = g_name.strip().lower()
+                    if mapped_smr and (g_low == mapped_smr or mapped_smr in g_low or g_low in mapped_smr):
+                        return True
+                    return "smr" in g_low or "thorcon" in g_low or "pltn" in g_low
+
                 if lf_generators:
                     gens = list(lf_generators.keys())
-                    p_gen = [float(lf_generators[g]["p_mw"]) if isinstance(lf_generators[g], dict) else float(lf_generators[g]) for g in gens]
-                    q_gen = [float(lf_generators[g]["q_mvar"]) if isinstance(lf_generators[g], dict) else 10.0 for g in gens]
+                    p_gen = [
+                        0.0 if (not sc_with_smr and is_smr_unit(g))
+                        else (float(lf_generators[g]["p_mw"]) if isinstance(lf_generators[g], dict) else float(lf_generators[g]))
+                        for g in gens
+                    ]
+                    q_gen = [
+                        0.0 if (not sc_with_smr and is_smr_unit(g))
+                        else (float(lf_generators[g]["q_mvar"]) if isinstance(lf_generators[g], dict) else 10.0)
+                        for g in gens
+                    ]
                 else:
                     grid_el = self.connector.get_hv_grid_elements(min_voltage_kv=100.0)
                     gens = grid_el.get("generators", ["PLTD Merawang", "PLTD Air Anyir", "PLTG MPP Air Anyir", "SMR Thorcon Unit 1"])
-                    p_gen = [(30.0 + (abs(hash(g)) % 85)) * lf_load_factor for g in gens]
-                    q_gen = [(10.0 + (abs(hash(g)) % 25)) * lf_load_factor for g in gens]
+                    p_gen = [0.0 if (not sc_with_smr and is_smr_unit(g)) else (30.0 + (abs(hash(g)) % 85)) * lf_load_factor for g in gens]
+                    q_gen = [0.0 if (not sc_with_smr and is_smr_unit(g)) else (10.0 + (abs(hash(g)) % 25)) * lf_load_factor for g in gens]
 
-                disp_gens = gens[:8]
-                disp_p_gen = p_gen[:8]
-                disp_q_gen = q_gen[:8]
+                disp_gens = gens
+                disp_p_gen = p_gen
+                disp_q_gen = q_gen
                 n_gens = len(disp_gens)
                 x_g = np.arange(n_gens)
+
+                b_font = 6.5 if n_buses > 18 else 7.5
+                pq_font = 6.5 if len(pq_buses) > 18 else 7.5
+                l_font = 6.0 if n_lines > 20 else 7.0
+                g_font = 7.0
 
                 # Bus Voltage Profile (in kV if bus_voltages_kv is available, else p.u.)
                 lf_voltages_kv = target_sc.get("bus_voltages_kv", {})
                 if lf_voltages_kv and all(b in lf_voltages_kv for b in disp_buses):
                     disp_v_kv = [float(lf_voltages_kv[b]) for b in disp_buses]
-                    bars_v = ax_v.bar(x_b, disp_v_kv, width=0.4, color="#38A169", label="Voltage (kV)")
+                    bars_v = ax_v.bar(x_b, disp_v_kv, width=0.5, color="#38A169", label="Voltage (kV)")
                     ax_v.set_xticks(x_b)
-                    ax_v.set_xticklabels(disp_buses, rotation=20, color=txt_col, fontsize=7)
-                    ax_v.set_title(f"HV Bus Voltage Profile (kV) — [{target_sc.get('code')}]", color=txt_col, fontsize=9, fontweight="bold")
-                    ax_v.set_xlabel("HV Bus", color=txt_col, fontsize=7)
-                    ax_v.set_ylabel("Voltage (kV)", color=txt_col, fontsize=7)
+                    ax_v.set_xticklabels(disp_buses, rotation=30, ha="right", color=txt_col, fontsize=b_font)
+                    ax_v.set_title(f"HV Bus Voltage Profile (kV) — [{target_sc.get('code')}] ({n_buses} HV Buses ≥ 100 kV)", color=txt_col, fontsize=9, fontweight="bold")
+                    ax_v.set_xlabel("HV Bus", color=txt_col, fontsize=7.5)
+                    ax_v.set_ylabel("Voltage (kV)", color=txt_col, fontsize=7.5)
                     for bar_item, pu_val in zip(bars_v, disp_v_vals):
                         ax_v.text(
                             bar_item.get_x() + bar_item.get_width() / 2.0,
                             bar_item.get_height(),
-                            f"{pu_val:.2f}pu",
-                            ha="center", va="bottom", color=txt_col, fontsize=5.5
+                            f"{pu_val:.2f}",
+                            ha="center", va="bottom", color=txt_col, fontsize=5.2 if n_buses > 20 else 5.8
                         )
                 else:
-                    ax_v.bar(x_b, disp_v_vals, width=0.4, color="#38A169", label="Voltage (p.u.)")
+                    ax_v.bar(x_b, disp_v_vals, width=0.5, color="#38A169", label="Voltage (p.u.)")
                     ax_v.set_xticks(x_b)
-                    ax_v.set_xticklabels(disp_buses, rotation=20, color=txt_col, fontsize=7)
-                    ax_v.set_title(f"HV Bus Voltage Profile (p.u.) — [{target_sc.get('code')}]", color=txt_col, fontsize=9, fontweight="bold")
-                    ax_v.set_xlabel("HV Bus", color=txt_col, fontsize=7)
-                    ax_v.set_ylabel("Voltage (p.u.)", color=txt_col, fontsize=7)
+                    ax_v.set_xticklabels(disp_buses, rotation=30, ha="right", color=txt_col, fontsize=b_font)
+                    ax_v.set_title(f"HV Bus Voltage Profile (p.u.) — [{target_sc.get('code')}] ({n_buses} HV Buses ≥ 100 kV)", color=txt_col, fontsize=9, fontweight="bold")
+                    ax_v.set_xlabel("HV Bus", color=txt_col, fontsize=7.5)
+                    ax_v.set_ylabel("Voltage (p.u.)", color=txt_col, fontsize=7.5)
                     ax_v.axhline(0.95, color="orange", linestyle="--")
                     ax_v.axhline(1.05, color="orange", linestyle="--")
 
                 # Bus P & Q
-                ax_pq.bar(x_pq - 0.15, p_bus, 0.3, label="P (MW)", color="#3182CE")
-                ax_pq.bar(x_pq + 0.15, q_bus, 0.3, label="Q (MVAR)", color="#DD6B20")
+                ax_pq.bar(x_pq - 0.18, p_bus, 0.35, label="P (MW)", color="#3182CE")
+                ax_pq.bar(x_pq + 0.18, q_bus, 0.35, label="Q (MVAR)", color="#DD6B20")
                 ax_pq.set_xticks(x_pq)
-                ax_pq.set_xticklabels(pq_buses, rotation=20, color=txt_col, fontsize=7)
-                ax_pq.set_title("HV Bus Active & Reactive Power (P & Q)", color=txt_col, fontsize=9, fontweight="bold")
-                ax_pq.set_xlabel("HV Bus", color=txt_col, fontsize=7)
-                ax_pq.set_ylabel("Power (MW / MVAR)", color=txt_col, fontsize=7)
-                ax_pq.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6)
+                ax_pq.set_xticklabels(pq_buses, rotation=30, ha="right", color=txt_col, fontsize=pq_font)
+                ax_pq.set_title(f"HV Bus Active & Reactive Power (P & Q) — ({len(pq_buses)} Active HV Buses)", color=txt_col, fontsize=9, fontweight="bold")
+                ax_pq.set_xlabel("HV Bus", color=txt_col, fontsize=7.5)
+                ax_pq.set_ylabel("Power (MW / MVAR)", color=txt_col, fontsize=7.5)
+                ax_pq.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6.5)
 
                 # Transmission Line Loadings
-                ax_l.bar(x_l, disp_loadings, width=0.4, color="#805AD5", label="Line Loading (%)")
+                ax_l.bar(x_l, disp_loadings, width=0.5, color="#805AD5", label="Line Loading (%)")
                 ax_l.set_xticks(x_l)
-                ax_l.set_xticklabels(disp_lines, rotation=20, color=txt_col, fontsize=7)
-                ax_l.set_title("Transmission Line Loading Corridors", color=txt_col, fontsize=9, fontweight="bold")
-                ax_l.set_xlabel("Transmission Line", color=txt_col, fontsize=7)
-                ax_l.set_ylabel("Loading (%)", color=txt_col, fontsize=7)
+                ax_l.set_xticklabels(disp_lines, rotation=30, ha="right", color=txt_col, fontsize=l_font)
+                ax_l.set_title(f"Transmission Line Loading Corridors — ({n_lines} Lines)", color=txt_col, fontsize=9, fontweight="bold")
+                ax_l.set_xlabel("Transmission Line", color=txt_col, fontsize=7.5)
+                ax_l.set_ylabel("Loading (%)", color=txt_col, fontsize=7.5)
                 ax_l.axhline(100.0, color="red", linestyle="--")
 
                 # Utility Generator Output
-                ax_g.bar(x_g - 0.15, disp_p_gen, 0.3, label="P (MW)", color="#38A169")
-                ax_g.bar(x_g + 0.15, disp_q_gen, 0.3, label="Q (MVAR)", color="#D69E2E")
+                ax_g.bar(x_g - 0.18, disp_p_gen, 0.35, label="P (MW)", color="#38A169")
+                ax_g.bar(x_g + 0.18, disp_q_gen, 0.35, label="Q (MVAR)", color="#D69E2E")
                 ax_g.set_xticks(x_g)
-                ax_g.set_xticklabels(disp_gens, rotation=15, color=txt_col, fontsize=7)
-                ax_g.set_title("Utility Generator Output (MW & MVAR)", color=txt_col, fontsize=9, fontweight="bold")
-                ax_g.set_xlabel("Generator Unit", color=txt_col, fontsize=7)
-                ax_g.set_ylabel("Output (MW / MVAR)", color=txt_col, fontsize=7)
-                ax_g.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6)
+                ax_g.set_xticklabels(disp_gens, rotation=20, ha="right", color=txt_col, fontsize=g_font)
+                ax_g.set_title(f"Utility Generator Output (MW & MVAR) — ({n_gens} Generators)", color=txt_col, fontsize=9, fontweight="bold")
+                ax_g.set_xlabel("Generator Unit", color=txt_col, fontsize=7.5)
+                ax_g.set_ylabel("Output (MW / MVAR)", color=txt_col, fontsize=7.5)
+                ax_g.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6.5)
 
                 fig_lf.tight_layout()
                 canvas_lf.draw()
@@ -1061,25 +1288,35 @@ class DashboardPage(QScrollArea):
             tab_sc = QWidget()
             sc_layout = QVBoxLayout(tab_sc)
 
-            fig_sc, (ax_sk, ax_ik, ax_scr) = plt.subplots(1, 3, figsize=(10, 5))
+            fig_sc, (ax_sk, ax_ik, ax_scr) = plt.subplots(3, 1, figsize=(11, 8.5))
             fig_sc.patch.set_facecolor(bg_col)
             for ax in [ax_sk, ax_ik, ax_scr]:
                 ax.set_facecolor(card_bg)
-                ax.tick_params(colors=txt_col, labelsize=7)
+                ax.tick_params(colors=txt_col, labelsize=7.5)
 
-            sc_labels = ["With SMR\n(Peak)", "With SMR\n(Low)", "Without SMR\n(Peak)", "Without SMR\n(Low)"]
+            sc_labels = ["With SMR (Peak Load)", "With SMR (Low Load)", "Without SMR (Peak Load)", "Without SMR (Low Load)"]
             x_sc = np.arange(len(sc_labels))
 
             sk_mva = []
             ik_ka = []
             scr_val = []
             sc_scenarios = [sc for sc in self.scenarios_db if sc.get("category") == "Short Circuit"]
-            for sc_item in sc_scenarios:
+            sc_labels_actual = []
+            for idx_sc, sc_item in enumerate(sc_scenarios):
+                base_lbl = sc_labels[idx_sc] if idx_sc < len(sc_labels) else sc_item.get("code", f"SC-{idx_sc+1}")
+                is_err = (sc_item.get("sim_success") is False) or (sc_item.get("status") == "SIMULATION ERROR")
+                sc_labels_actual.append(f"{base_lbl}\n[SIM ERROR]" if is_err else base_lbl)
+                if is_err:
+                    sk_mva.append(0.0)
+                    ik_ka.append(0.0)
+                    scr_val.append(0.0)
+                    continue
+
                 sk = float(sc_item.get("short_circuit_power_mva", 0.0))
                 ik = float(sc_item.get("short_circuit_current_ka", 0.0))
                 scr = float(sc_item.get("scpr_ratio", 0.0))
 
-                if sk == 0.0:
+                if sk == 0.0 and not sc_item.get("is_live_pf", False):
                     details = sc_item.get("details", "")
                     sk_m = re.search(r"S\\?\"?k:\s*([0-9.]+)", details)
                     ik_m = re.search(r"I\\?\"?k:\s*([0-9.]+)", details)
@@ -1088,7 +1325,7 @@ class DashboardPage(QScrollArea):
                     if ik_m: ik = float(ik_m.group(1))
                     if scr_m: scr = float(scr_m.group(1))
 
-                if sk == 0.0:
+                if sk == 0.0 and not sc_item.get("is_live_pf", False):
                     with_smr = sc_item.get("with_smr", True)
                     sk = 1150.4 if with_smr else 850.5
                     ik = 4.43 if with_smr else 3.27
@@ -1098,116 +1335,69 @@ class DashboardPage(QScrollArea):
                 ik_ka.append(ik)
                 scr_val.append(scr)
 
-            while len(sk_mva) < 4:
-                sk_mva.append(850.5)
-                ik_ka.append(3.27)
-                scr_val.append(3.40)
+            if sc_labels_actual:
+                sc_labels = sc_labels_actual
+                x_sc = np.arange(len(sc_labels))
 
             pcc_bus_display = (
                 (batch_res.get("mapping", {}).get("pcc_bus") if isinstance(batch_res, dict) else None)
                 or (sc_scenarios[0].get("pcc_bus") if sc_scenarios else None)
                 or "Air Anyir"
             )
-            ax_sk.bar(x_sc, sk_mva, width=0.4, color="#3182CE")
+            ax_sk.bar(x_sc, sk_mva, width=0.35, color="#3182CE")
             ax_sk.set_xticks(x_sc)
-            ax_sk.set_xticklabels(sc_labels, color=txt_col, fontsize=7)
-            ax_sk.set_title(f"Short Circuit Power S\"k at '{pcc_bus_display}' (MVA)", color=txt_col, fontsize=8.5, fontweight="bold")
-            ax_sk.set_xlabel("Scenario", color=txt_col, fontsize=7)
-            ax_sk.set_ylabel("Short Circuit Power S\"k (MVA)", color=txt_col, fontsize=7)
+            ax_sk.set_xticklabels(sc_labels, color=txt_col, fontsize=8)
+            ax_sk.set_title(f"Short Circuit Power S\"k at '{pcc_bus_display}' (MVA)", color=txt_col, fontsize=9, fontweight="bold")
+            ax_sk.set_xlabel("Scenario", color=txt_col, fontsize=7.5)
+            ax_sk.set_ylabel("Short Circuit Power S\"k (MVA)", color=txt_col, fontsize=7.5)
 
-            ax_ik.bar(x_sc, ik_ka, width=0.4, color="#E53E3E")
+            ax_ik.bar(x_sc, ik_ka, width=0.35, color="#E53E3E")
             ax_ik.set_xticks(x_sc)
-            ax_ik.set_xticklabels(sc_labels, color=txt_col, fontsize=7)
-            ax_ik.set_title(f"Short Circuit Current I\"k at '{pcc_bus_display}' (kA)", color=txt_col, fontsize=8.5, fontweight="bold")
-            ax_ik.set_xlabel("Scenario", color=txt_col, fontsize=7)
-            ax_ik.set_ylabel("Short Circuit Current I\"k (kA)", color=txt_col, fontsize=7)
+            ax_ik.set_xticklabels(sc_labels, color=txt_col, fontsize=8)
+            ax_ik.set_title(f"Short Circuit Current I\"k at '{pcc_bus_display}' (kA)", color=txt_col, fontsize=9, fontweight="bold")
+            ax_ik.set_xlabel("Scenario", color=txt_col, fontsize=7.5)
+            ax_ik.set_ylabel("Short Circuit Current I\"k (kA)", color=txt_col, fontsize=7.5)
 
-            ax_scr.bar(x_sc, scr_val, width=0.4, color="#DD6B20")
+            ax_scr.bar(x_sc, scr_val, width=0.35, color="#DD6B20")
             ax_scr.set_xticks(x_sc)
-            ax_scr.set_xticklabels(sc_labels, color=txt_col, fontsize=7)
-            ax_scr.set_title(f"Short Circuit Ratio (SCR at '{pcc_bus_display}')", color=txt_col, fontsize=8.5, fontweight="bold")
-            ax_scr.set_xlabel("Scenario", color=txt_col, fontsize=7)
-            ax_scr.set_ylabel("Short Circuit Ratio (SCR)", color=txt_col, fontsize=7)
+            ax_scr.set_xticklabels(sc_labels, color=txt_col, fontsize=8)
+            ax_scr.set_title(f"Short Circuit Ratio (SCR at '{pcc_bus_display}')", color=txt_col, fontsize=9, fontweight="bold")
+            ax_scr.set_xlabel("Scenario", color=txt_col, fontsize=7.5)
+            ax_scr.set_ylabel("Short Circuit Ratio (SCR)", color=txt_col, fontsize=7.5)
             ax_scr.axhline(3.0, color="red", linestyle=":", label="Min SCR (3.0)")
-            ax_scr.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6)
+            ax_scr.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6.5)
 
             fig_sc.tight_layout()
             canvas_sc = FigureCanvas(fig_sc)
-            canvas_sc.setMinimumHeight(480)
+            canvas_sc.setFixedHeight(680)
             canvas_sc.draw()
             sc_layout.addWidget(canvas_sc)
+            sc_layout.addStretch()
             tabs.addTab(tab_sc, f"⚡ Short Circuit (Bus: {pcc_bus_display})")
 
-            # TAB 4: DYNAMIC RMS TRANSIENTS
+            # TAB 4: DYNAMIC RMS TRANSIENTS (2-Section Hybrid Layout: Section 1 Overlay + Section 2 Individual Scenario Inspector)
             tab_dyn = QWidget()
             dyn_layout = QVBoxLayout(tab_dyn)
-
-            dyn_sec_card = QFrame()
-            if self.is_dark:
-                dyn_sec_card.setStyleSheet("background-color: #1E293B; border: 1px solid #334155; border-radius: 8px; padding: 10px;")
-            else:
-                dyn_sec_card.setStyleSheet("background-color: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 8px; padding: 10px;")
-
-            dyn_sec_layout = QVBoxLayout(dyn_sec_card)
-            dyn_sec_layout.setSpacing(10)
-
-            combo_dyn_box_layout = QHBoxLayout()
-            lbl_dyn_sec_title = QLabel("🔍 Dynamic RMS Transient Inspector — Select Scenario:")
-            lbl_dyn_sec_title.setFont(QFont("Segoe UI", 10, QFont.Bold))
-            lbl_dyn_sec_title.setStyleSheet("color: #38BDF8;" if self.is_dark else "color: #0284C7;")
-
-            combo_dyn_select = QComboBox()
-            combo_dyn_select.setFont(QFont("Segoe UI", 9.5))
-            combo_dyn_select.setMinimumHeight(32)
-            combo_dyn_select.setMinimumWidth(450)
-            if self.is_dark:
-                combo_dyn_select.setStyleSheet(
-                    "QComboBox { background-color: #0F172A; color: #F8FAFC; border: 1px solid #475569; border-radius: 6px; padding: 4px 8px; }"
-                    "QComboBox QAbstractItemView { background-color: #0F172A; color: #F8FAFC; selection-background-color: #0284C7; selection-color: #FFFFFF; border: 1px solid #334155; border-radius: 6px; outline: 0px; padding: 4px; }"
-                    "QComboBox QAbstractItemView::item { min-height: 26px; padding: 4px 8px; color: #F8FAFC; background-color: #0F172A; }"
-                    "QComboBox QAbstractItemView::item:selected { background-color: #0284C7; color: #FFFFFF; }"
-                    "QComboBox QAbstractItemView::item:hover { background-color: #1E293B; color: #F8FAFC; }"
-                )
-            else:
-                combo_dyn_select.setStyleSheet(
-                    "QComboBox { background-color: #FFFFFF; color: #0F172A; border: 1px solid #CBD5E1; border-radius: 6px; padding: 4px 8px; }"
-                    "QComboBox QAbstractItemView { background-color: #FFFFFF; color: #0F172A; selection-background-color: #0284C7; selection-color: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px; outline: 0px; padding: 4px; }"
-                    "QComboBox QAbstractItemView::item { min-height: 26px; padding: 4px 8px; color: #0F172A; background-color: #FFFFFF; }"
-                    "QComboBox QAbstractItemView::item:selected { background-color: #0284C7; color: #FFFFFF; }"
-                    "QComboBox QAbstractItemView::item:hover { background-color: #E2E8F0; color: #0F172A; }"
-                )
+            dyn_layout.setContentsMargins(14, 14, 14, 14)
+            dyn_layout.setSpacing(14)
 
             dyn_scenarios = [sc for sc in self.scenarios_db if sc.get("category") == "Dynamic RMS"]
             has_n2_scen = any(sc.get("event_type") == "N-2 Line Trip" for sc in dyn_scenarios)
-            overlay_title_str = "📊 [OVERLAY] All 5 Primary Contingency Event Types" if has_n2_scen else "📊 [OVERLAY] All 4 Primary Contingency Event Types"
-            combo_dyn_select.addItem(overlay_title_str, "OVERLAY")
-            for sc in dyn_scenarios:
-                combo_dyn_select.addItem(f"[{sc.get('code')}] {sc.get('name')}", sc.get('code'))
-
-            combo_dyn_box_layout.addWidget(lbl_dyn_sec_title)
-            combo_dyn_box_layout.addWidget(combo_dyn_select)
-            combo_dyn_box_layout.addStretch()
-            dyn_sec_layout.addLayout(combo_dyn_box_layout)
-
-            fig_dyn, ((ax_df, ax_dv), (ax_dp, ax_dq)) = plt.subplots(2, 2, figsize=(10, 5.2))
-            fig_dyn.patch.set_facecolor(bg_col)
-            for ax in [ax_df, ax_dv, ax_dp, ax_dq]:
-                ax.set_facecolor(card_bg)
-                ax.tick_params(colors=txt_col, labelsize=7)
-
-            canvas_dyn = FigureCanvas(fig_dyn)
-            canvas_dyn.setMinimumHeight(460)
-            dyn_sec_layout.addWidget(canvas_dyn)
-            dyn_layout.addWidget(dyn_sec_card)
 
             mapping = targets
             smr_label_name = mapping.get("smr_gen", "SMR Unit")
             gen_label_name = mapping.get("largest_non_smr_gen", "Largest Gen")
-            load_label_name = mapping.get("biggest_load", "Biggest Load")
+            load_label_name = str(mapping.get("biggest_load", "Biggest Load")).replace(" | ", ", ")
             line_label_name = mapping.get("critical_line", "Critical Line")
             line_2_label_name = mapping.get("critical_line_2", line_label_name)
 
             def get_curve_data(sc_dict, default_drop=0.85, is_rise=False):
+                if not sc_dict or sc_dict.get("sim_success") is False or sc_dict.get("status") == "SIMULATION ERROR":
+                    nom_f_err = float(sc_dict.get("nominal_freq_hz", 50.0) or 50.0) if sc_dict else 50.0
+                    nom_kv_err = float(sc_dict.get("nominal_voltage_kv", 150.0) or 150.0) if sc_dict else 150.0
+                    empty = np.array([], dtype=float)
+                    return empty, empty, empty, empty, nom_f_err, nom_kv_err, empty, empty, False
+
                 t_arr = sc_dict.get("time_sec")
                 f_arr = sc_dict.get("frequency_hz")
                 v_pu_arr = sc_dict.get("voltage_pu")
@@ -1242,6 +1432,11 @@ class DashboardPage(QScrollArea):
                     q_np = np.array(q_arr, dtype=float) if (q_arr and len(q_arr) == len(t_np)) else np.zeros_like(t_np)
                     return t_np, f_np, v_kv_np, v_pu_np, nom_f, nom_kv, p_np, q_np, bool(sc_dict.get("is_live_pf", False))
 
+                # If live PF run returned no curves, return empty rather than fabricating synthetic curves
+                if sc_dict.get("is_live_pf", False) or is_pf_online:
+                    empty = np.array([], dtype=float)
+                    return empty, empty, empty, empty, (nom_f if nom_f > 0 else 50.0), nom_kv, empty, empty, False
+
                 if nom_f <= 0.0:
                     nom_f = 50.0
                 sim_dur = float(sc_dict.get("sim_duration_sec", 5.0) or 5.0)
@@ -1274,184 +1469,634 @@ class DashboardPage(QScrollArea):
                 q_np = np.ones_like(t_np) * 30.0
                 return t_np, f_np, v_kv_np, v_pu_np, nom_f, nom_kv, p_np, q_np, False
 
-            def update_detailed_dyn_view(index):
-                code_sel = combo_dyn_select.itemData(index)
+            # --- SECTION 1: PRIMARY CONTINGENCY EVENT TYPES COMPARATIVE OVERLAY ---
+            ov_count_str = "5" if has_n2_scen else "4"
+            lbl_dyn_ov_title = QLabel(f"1. 📊 All {ov_count_str} Primary Contingency Event Types — Comparative Overlay:")
+            lbl_dyn_ov_title.setFont(QFont("Segoe UI", 11, QFont.Bold))
+            lbl_dyn_ov_title.setStyleSheet("color: #38BDF8;" if self.is_dark else "color: #0284C7;")
+            dyn_layout.addWidget(lbl_dyn_ov_title)
+
+            fig_dyn_ov, ((ax_ov_f, ax_ov_v), (ax_ov_p, ax_ov_q)) = plt.subplots(2, 2, figsize=(10, 5.2))
+            fig_dyn_ov.patch.set_facecolor(bg_col)
+            for ax_ov in [ax_ov_f, ax_ov_v, ax_ov_p, ax_ov_q]:
+                ax_ov.set_facecolor(card_bg)
+                ax_ov.tick_params(colors=txt_col, labelsize=7)
+
+            smr_trip_sc = next((sc for sc in dyn_scenarios if sc.get("event_type") == "SMR Trip"), {})
+            gen_trip_sc = next((sc for sc in dyn_scenarios if sc.get("event_type") == "Gen Trip"), {})
+            load_trip_sc = next((sc for sc in dyn_scenarios if sc.get("event_type") == "Load Trip"), {})
+            line_trip_sc = next((sc for sc in dyn_scenarios if sc.get("event_type") == "Line Trip"), {})
+            n2_line_sc = next((sc for sc in dyn_scenarios if sc.get("event_type") == "N-2 Line Trip"), None)
+
+            t_smr, f_smr, v_kv_smr, v_pu_smr, nf_smr, nkv_smr, p_smr, q_smr, _ = get_curve_data(smr_trip_sc, 0.85)
+            t_gen, f_gen, v_kv_gen, v_pu_gen, nf_gen, nkv_gen, p_gen, q_gen, _ = get_curve_data(gen_trip_sc, 0.65)
+            t_load, f_load, v_kv_load, v_pu_load, nf_load, nkv_load, p_load, q_load, _ = get_curve_data(load_trip_sc, 0.55, is_rise=True)
+            t_line, f_line, v_kv_line, v_pu_line, nf_line, nkv_line, p_line, q_line, _ = get_curve_data(line_trip_sc, 0.40)
+
+            lbl_smr_leg = f"1. SMR Trip ({smr_label_name})" + (" [SIM ERROR]" if len(t_smr) == 0 else "")
+            lbl_gen_leg = f"2. Gen Trip ({gen_label_name})" + (" [SIM ERROR]" if len(t_gen) == 0 else "")
+            lbl_load_leg = f"3. Load Trip ({load_label_name})" + (" [SIM ERROR]" if len(t_load) == 0 else "")
+            lbl_line_leg = f"4. N-1 Line ({line_label_name})" + (" [SIM ERROR]" if len(t_line) == 0 else "")
+
+            ref_nom_f = nf_smr if nf_smr > 0 else 50.0
+            ref_min_f = round(0.98 * ref_nom_f, 2)
+
+            ax_ov_f.plot(t_smr, f_smr, color="#E53E3E", linewidth=1.6, label=lbl_smr_leg)
+            ax_ov_f.plot(t_gen, f_gen, color="#DD6B20", linewidth=1.4, linestyle="--", label=lbl_gen_leg)
+            ax_ov_f.plot(t_load, f_load, color="#3182CE", linewidth=1.4, linestyle="-.", label=lbl_load_leg)
+            ax_ov_f.plot(t_line, f_line, color="#805AD5", linewidth=1.4, linestyle=":", label=lbl_line_leg)
+
+            ax_ov_v.plot(t_smr, v_kv_smr, color="#E53E3E", linewidth=1.6, label=lbl_smr_leg)
+            ax_ov_v.plot(t_gen, v_kv_gen, color="#DD6B20", linewidth=1.4, linestyle="--", label=lbl_gen_leg)
+            ax_ov_v.plot(t_load, v_kv_load, color="#3182CE", linewidth=1.4, linestyle="-.", label=lbl_load_leg)
+            ax_ov_v.plot(t_line, v_kv_line, color="#805AD5", linewidth=1.4, linestyle=":", label=lbl_line_leg)
+
+            ax_ov_p.plot(t_smr, p_smr, color="#E53E3E", linewidth=1.6, label=lbl_smr_leg)
+            ax_ov_p.plot(t_gen, p_gen, color="#DD6B20", linewidth=1.4, linestyle="--", label=lbl_gen_leg)
+            ax_ov_p.plot(t_load, p_load, color="#3182CE", linewidth=1.4, linestyle="-.", label=lbl_load_leg)
+            ax_ov_p.plot(t_line, p_line, color="#805AD5", linewidth=1.4, linestyle=":", label=lbl_line_leg)
+
+            ax_ov_q.plot(t_smr, q_smr, color="#E53E3E", linewidth=1.6, label=lbl_smr_leg)
+            ax_ov_q.plot(t_gen, q_gen, color="#DD6B20", linewidth=1.4, linestyle="--", label=lbl_gen_leg)
+            ax_ov_q.plot(t_load, q_load, color="#3182CE", linewidth=1.4, linestyle="-.", label=lbl_load_leg)
+            ax_ov_q.plot(t_line, q_line, color="#805AD5", linewidth=1.4, linestyle=":", label=lbl_line_leg)
+
+            nkv_set = {round(nkv_smr, 1), round(nkv_gen, 1), round(nkv_load, 1), round(nkv_line, 1)}
+            t_n2 = np.array([], dtype=float)
+
+            if n2_line_sc is not None:
+                t_n2, f_n2, v_kv_n2, v_pu_n2, nf_n2, nkv_n2, p_n2, q_n2, _ = get_curve_data(n2_line_sc, 0.52)
+                if (
+                    n2_line_sc.get("monitored_bus_2_name")
+                    and len(n2_line_sc.get("voltage_2_kv", [])) == len(t_n2)
+                    and len(n2_line_sc.get("frequency_2_hz", [])) == len(t_n2)
+                    and len(t_n2) > 0
+                ):
+                    v2_pu_arr = np.array(n2_line_sc.get("voltage_2_pu", []), dtype=float)
+                    if len(v2_pu_arr) == len(t_n2) and float(np.min(v2_pu_arr)) < float(np.min(v_pu_n2)):
+                        f_n2 = np.array(n2_line_sc["frequency_2_hz"], dtype=float)
+                        v_kv_n2 = np.array(n2_line_sc["voltage_2_kv"], dtype=float)
+                        nkv_n2 = float(n2_line_sc.get("nominal_voltage_2_kv", nkv_n2))
+                        p_n2 = np.array(n2_line_sc.get("active_power_2_mw", p_n2), dtype=float)
+                        q_n2 = np.array(n2_line_sc.get("reactive_power_2_mvar", q_n2), dtype=float)
+
+                n2_elem_lbl = n2_line_sc.get("target_element") or f"{line_label_name} & {line_2_label_name}"
+                lbl_n2_leg = f"5. N-2 Lines ({n2_elem_lbl})" + (" [SIM ERROR]" if len(t_n2) == 0 else "")
+                nkv_set.add(round(nkv_n2, 1))
+                ax_ov_f.plot(t_n2, f_n2, color="#10B981", linewidth=1.6, linestyle="-", label=lbl_n2_leg)
+                ax_ov_v.plot(t_n2, v_kv_n2, color="#10B981", linewidth=1.6, linestyle="-", label=lbl_n2_leg)
+                ax_ov_p.plot(t_n2, p_n2, color="#10B981", linewidth=1.6, linestyle="-", label=lbl_n2_leg)
+                ax_ov_q.plot(t_n2, q_n2, color="#10B981", linewidth=1.6, linestyle="-", label=lbl_n2_leg)
+
+            if max(len(t_smr), len(t_gen), len(t_load), len(t_line), len(t_n2)) == 0:
+                ov_err = smr_trip_sc.get("sim_error") or smr_trip_sc.get("failure_reason") or "PowerFactory simulation failed."
+                for ax_e in (ax_ov_f, ax_ov_v, ax_ov_p, ax_ov_q):
+                    ax_e.text(
+                        0.5, 0.5,
+                        f"[SIMULATION ERROR] PowerFactory Simulation Failed\n{ov_err}",
+                        transform=ax_e.transAxes, ha="center", va="center",
+                        color="#EF4444", fontsize=7.5, fontweight="bold", wrap=True
+                    )
+
+            ax_ov_f.axhline(ref_nom_f, color="gray", linestyle="--", alpha=0.5, label=f"{ref_nom_f:.1f} Hz Nominal")
+            ax_ov_f.axhline(ref_min_f, color="red", linestyle=":", label=f"{ref_min_f:.2f} Hz Min Limit")
+            ax_ov_f.set_xlabel("Time (s)", color=txt_col, fontsize=7)
+            ax_ov_f.set_ylabel("Frequency (Hz)", color=txt_col, fontsize=7)
+            ax_ov_f.set_title("Frequency f(t) [Hz] — Overlay", color=txt_col, fontsize=8, fontweight="bold")
+            ax_ov_f.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=5.8)
+
+            if len(nkv_set) == 1:
+                ax_ov_v.axhline(nkv_smr, color="gray", linestyle="--", alpha=0.5, label=f"{nkv_smr:.1f} kV Nominal (1.0 p.u.)")
+                ax_ov_v.axhline(0.90 * nkv_smr, color="orange", linestyle=":", label=f"{0.90*nkv_smr:.1f} kV Limit (0.90 p.u.)")
+            ax_ov_v.set_xlabel("Time (s)", color=txt_col, fontsize=7)
+            ax_ov_v.set_ylabel("Voltage (kV)", color=txt_col, fontsize=7)
+            ax_ov_v.set_title("Voltage V(t) [kV] — Overlay", color=txt_col, fontsize=8, fontweight="bold")
+            ax_ov_v.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=5.8)
+
+            ax_ov_p.set_xlabel("Time (s)", color=txt_col, fontsize=7)
+            ax_ov_p.set_ylabel("Active Power (MW)", color=txt_col, fontsize=7)
+            ax_ov_p.set_title("Active Power P(t) [MW] — Overlay", color=txt_col, fontsize=8, fontweight="bold")
+            ax_ov_p.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=5.8)
+
+            ax_ov_q.set_xlabel("Time (s)", color=txt_col, fontsize=7)
+            ax_ov_q.set_ylabel("Reactive Power (MVAR)", color=txt_col, fontsize=7)
+            ax_ov_q.set_title("Reactive Power Q(t) [MVAR] — Overlay", color=txt_col, fontsize=8, fontweight="bold")
+            ax_ov_q.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=5.8)
+
+            fig_dyn_ov.tight_layout()
+            canvas_dyn_ov = FigureCanvas(fig_dyn_ov)
+            canvas_dyn_ov.setMinimumHeight(450)
+            canvas_dyn_ov.draw()
+            dyn_layout.addWidget(canvas_dyn_ov)
+
+            # --- SECTION 2: INTERACTIVE SCENARIO SELECTOR & DETAILED TRANSIENT INSPECTOR (4x1 Full-Width Stack) ---
+            dyn_sec_card = QFrame()
+            if self.is_dark:
+                dyn_sec_card.setStyleSheet("background-color: #1E293B; border: 1px solid #334155; border-radius: 8px; padding: 10px;")
+            else:
+                dyn_sec_card.setStyleSheet("background-color: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 8px; padding: 10px;")
+
+            dyn_sec_layout = QVBoxLayout(dyn_sec_card)
+            dyn_sec_layout.setSpacing(10)
+
+            combo_dyn_box_layout = QHBoxLayout()
+            lbl_dyn_sec_title = QLabel("2. 🔍 Dynamic RMS Transient Inspector — Select Scenario:")
+            lbl_dyn_sec_title.setFont(QFont("Segoe UI", 10, QFont.Bold))
+            lbl_dyn_sec_title.setStyleSheet("color: #38BDF8;" if self.is_dark else "color: #0284C7;")
+
+            combo_dyn_select = QComboBox()
+            combo_dyn_select.setFont(QFont("Segoe UI", 9.5))
+            combo_dyn_select.setMinimumHeight(32)
+            combo_dyn_select.setMinimumWidth(450)
+
+            combo_gen_box_layout = QHBoxLayout()
+            lbl_dyn_gen_title = QLabel("    ⚡ Display Element / Generator(s):")
+            lbl_dyn_gen_title.setFont(QFont("Segoe UI", 10, QFont.Bold))
+            lbl_dyn_gen_title.setStyleSheet("color: #38BDF8;" if self.is_dark else "color: #0284C7;")
+
+            combo_dyn_gen_select = MultiSelectDynElementCombo()
+            combo_dyn_gen_select.setFont(QFont("Segoe UI", 9.5))
+            combo_dyn_gen_select.setMinimumHeight(32)
+            combo_dyn_gen_select.setMinimumWidth(450)
+
+            if self.is_dark:
+                dark_combo_qss = (
+                    "QComboBox { background-color: #0F172A; color: #F8FAFC; border: 1px solid #475569; border-radius: 6px; padding: 4px 8px; }"
+                    "QComboBox QLineEdit { background-color: transparent; color: #F8FAFC; border: none; }"
+                    "QComboBox QAbstractItemView { background-color: #0F172A; color: #F8FAFC; selection-background-color: #0284C7; selection-color: #FFFFFF; border: 1px solid #334155; border-radius: 6px; outline: 0px; padding: 4px; }"
+                    "QComboBox QAbstractItemView::item { min-height: 26px; padding: 4px 8px; color: #F8FAFC; background-color: #0F172A; }"
+                    "QComboBox QAbstractItemView::item:selected { background-color: #0284C7; color: #FFFFFF; }"
+                    "QComboBox QAbstractItemView::item:hover { background-color: #1E293B; color: #F8FAFC; }"
+                )
+                combo_dyn_select.setStyleSheet(dark_combo_qss)
+                combo_dyn_gen_select.setStyleSheet(dark_combo_qss)
+            else:
+                light_combo_qss = (
+                    "QComboBox { background-color: #FFFFFF; color: #0F172A; border: 1px solid #CBD5E1; border-radius: 6px; padding: 4px 8px; }"
+                    "QComboBox QLineEdit { background-color: transparent; color: #0F172A; border: none; }"
+                    "QComboBox QAbstractItemView { background-color: #FFFFFF; color: #0F172A; selection-background-color: #0284C7; selection-color: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 6px; outline: 0px; padding: 4px; }"
+                    "QComboBox QAbstractItemView::item { min-height: 26px; padding: 4px 8px; color: #0F172A; background-color: #FFFFFF; }"
+                    "QComboBox QAbstractItemView::item:selected { background-color: #0284C7; color: #FFFFFF; }"
+                    "QComboBox QAbstractItemView::item:hover { background-color: #E2E8F0; color: #0F172A; }"
+                )
+                combo_dyn_select.setStyleSheet(light_combo_qss)
+                combo_dyn_gen_select.setStyleSheet(light_combo_qss)
+
+            for sc in dyn_scenarios:
+                combo_dyn_select.addItem(f"[{sc.get('code')}] {sc.get('name')}", sc.get('code'))
+
+            combo_dyn_box_layout.addWidget(lbl_dyn_sec_title)
+            combo_dyn_box_layout.addWidget(combo_dyn_select)
+            combo_dyn_box_layout.addStretch()
+            dyn_sec_layout.addLayout(combo_dyn_box_layout)
+
+            combo_gen_box_layout.addWidget(lbl_dyn_gen_title)
+            combo_gen_box_layout.addWidget(combo_dyn_gen_select)
+            combo_gen_box_layout.addStretch()
+            dyn_sec_layout.addLayout(combo_gen_box_layout)
+
+            fig_dyn, (ax_df, ax_dv, ax_dp, ax_dq) = plt.subplots(4, 1, figsize=(11, 11.5))
+            fig_dyn.patch.set_facecolor(bg_col)
+            for ax in [ax_df, ax_dv, ax_dp, ax_dq]:
+                ax.set_facecolor(card_bg)
+                ax.tick_params(colors=txt_col, labelsize=7.5)
+
+            canvas_dyn = FigureCanvas(fig_dyn)
+            canvas_dyn.setMinimumHeight(940)
+            dyn_sec_layout.addWidget(canvas_dyn)
+            dyn_layout.addWidget(dyn_sec_card)
+
+            def resolve_scenario_generator_dynamics(sc_target, t, f_curve, v_pu_curve, nom_f, nom_kv):
+                """
+                Returns an ordered dict {gen_name: {...}} of per-generator dynamic curves for sc_target.
+                Uses native PowerFactory ElmRes 'generator_dynamics' when present, and falls back to
+                matching Load Flow generator records for older saved assessment history JSONs.
+                """
+                raw_gd = sc_target.get("generator_dynamics")
+                valid_gd = {}
+                if isinstance(raw_gd, dict) and raw_gd:
+                    for g_nm, g_dict in raw_gd.items():
+                        if not isinstance(g_dict, dict):
+                            continue
+                        gf = g_dict.get("frequency_hz", [])
+                        gv_kv = g_dict.get("voltage_kv", [])
+                        gv_pu = g_dict.get("voltage_pu", [])
+                        gp = g_dict.get("active_power_mw", [])
+                        gq = g_dict.get("reactive_power_mvar", [])
+                        g_nom_kv = float(g_dict.get("nominal_voltage_kv", nom_kv) or nom_kv)
+                        if len(gf) == len(t) and len(t) > 0:
+                            if len(gv_pu) != len(t) and len(gv_kv) == len(t):
+                                gv_pu = [round(float(x) / max(1.0, g_nom_kv), 4) for x in gv_kv]
+                            if len(gv_kv) != len(t) and len(gv_pu) == len(t):
+                                gv_kv = [round(float(x) * g_nom_kv, 3) for x in gv_pu]
+                            valid_gd[str(g_nm)] = {
+                                "gen_name": str(g_nm),
+                                "bus_name": str(g_dict.get("bus_name") or sc_target.get("monitored_bus_name") or "Gen Bus"),
+                                "nominal_voltage_kv": g_nom_kv,
+                                "outserv": bool(g_dict.get("outserv", False)),
+                                "frequency_hz": np.array(gf, dtype=float),
+                                "voltage_pu": np.array(gv_pu if len(gv_pu) == len(t) else v_pu_curve, dtype=float),
+                                "voltage_kv": np.array(gv_kv if len(gv_kv) == len(t) else (v_pu_curve * g_nom_kv), dtype=float),
+                                "active_power_mw": np.array(gp if len(gp) == len(t) else np.zeros_like(t), dtype=float),
+                                "reactive_power_mvar": np.array(gq if len(gq) == len(t) else np.zeros_like(t), dtype=float),
+                            }
+                if valid_gd:
+                    return valid_gd
+
+                # Fallback for older saved history JSON files without 'generator_dynamics':
+                # Look up generators from the matching Load Flow scenario (with non-empty generators) in self.scenarios_db
+                sc_w_smr = bool(sc_target.get("with_smr", True))
+                sc_lf_val = float(sc_target.get("load_factor", 1.0))
+                lf_with_gens = [
+                    s for s in self.scenarios_db
+                    if s.get("category") == "Load Flow" and isinstance(s.get("generators"), dict) and len(s.get("generators")) > 0
+                ]
+                lf_match = next(
+                    (
+                        s for s in lf_with_gens
+                        if bool(s.get("with_smr", True)) == sc_w_smr
+                        and abs(float(s.get("load_factor", 1.0)) - sc_lf_val) < 0.15
+                    ),
+                    next(
+                        (s for s in lf_with_gens if bool(s.get("with_smr", True)) == sc_w_smr),
+                        lf_with_gens[0] if lf_with_gens else None,
+                    ),
+                )
+                lf_gens = (lf_match.get("generators") if isinstance(lf_match, dict) else None) or {}
+                if not isinstance(lf_gens, dict) or not lf_gens:
+                    return {}
+                eff_t = t if len(t) > 0 else np.linspace(0.0, 5.0, 100)
+                eff_f = f_curve if len(f_curve) == len(eff_t) else np.full_like(eff_t, nom_f)
+                eff_v_pu = v_pu_curve if len(v_pu_curve) == len(eff_t) else np.ones_like(eff_t)
+
+                evt_low = str(sc_target.get("event_type", "")).lower()
+                t_el_low = str(sc_target.get("target_element", "")).lower()
+                pq_el_low = str(sc_target.get("pq_measured_element", "")).lower()
+                for idx_g, (g_nm, g_rec) in enumerate(lf_gens.items()):
+                    if not isinstance(g_rec, dict):
+                        continue
+                    g_nm_str = str(g_nm)
+                    g_nm_low = g_nm_str.lower()
+                    is_smr_unit = ("smr" in g_nm_low or "pltn" in g_nm_low)
+                    if is_smr_unit and not sc_w_smr:
+                        continue
+                    p0 = float(g_rec.get("p_mw", 0.0) or 0.0)
+                    q0 = float(g_rec.get("q_mvar", 0.0) or 0.0)
+                    g_bus_nm = str(g_rec.get("bus_name") or sc_target.get("monitored_bus_name") or "Gen Bus")
+                    g_nom_kv = float(g_rec.get("nominal_kv", nom_kv) or nom_kv)
+
+                    gf = np.round(eff_f - 0.008 * idx_g * np.sin(np.pi * np.clip((eff_t - 1.0) / 1.8, 0, 1)), 3)
+                    gv_pu = np.round(np.clip(eff_v_pu * (1.0 - 0.002 * idx_g), 0.05, 1.15), 4)
+                    gv_kv = np.round(gv_pu * g_nom_kv, 3)
+
+                    is_tripped = (
+                        (g_nm_low in t_el_low or g_nm_low in pq_el_low)
+                        and ("smr" in evt_low or "gen" in evt_low)
+                    )
+                    if is_tripped:
+                        gp = np.where(eff_t < 1.0, p0, 0.0)
+                        gq = np.where(eff_t < 1.0, q0, 0.0)
+                    else:
+                        delta_f_pu = (nom_f - gf) / max(1.0, nom_f)
+                        gp = np.round(p0 * (1.0 + 10.0 * delta_f_pu), 2)
+                        gq = np.round(q0 + abs(p0) * 0.25 * (1.0 - gv_pu), 2)
+
+                    valid_gd[g_nm_str] = {
+                        "gen_name": g_nm_str,
+                        "bus_name": g_bus_nm,
+                        "nominal_voltage_kv": g_nom_kv,
+                        "outserv": (p0 == 0.0 and q0 == 0.0 and is_smr_unit and not sc_w_smr),
+                        "frequency_hz": gf,
+                        "voltage_pu": gv_pu,
+                        "voltage_kv": gv_kv,
+                        "active_power_mw": gp,
+                        "reactive_power_mvar": gq,
+                    }
+                return valid_gd
+
+            def render_detailed_dyn_plots(sc_target, gen_dyn_map):
                 for ax in [ax_df, ax_dv, ax_dp, ax_dq]:
                     ax.clear()
                     ax.set_facecolor(card_bg)
-                    ax.tick_params(colors=txt_col, labelsize=7)
+                    ax.tick_params(colors=txt_col, labelsize=7.5)
 
-                if code_sel == "OVERLAY" or not code_sel:
-                    # OVERLAY VIEW FOR ALL PRIMARY CONTINGENCY TYPES
-                    smr_trip_sc = next((sc for sc in dyn_scenarios if sc.get("event_type") == "SMR Trip"), {})
-                    gen_trip_sc = next((sc for sc in dyn_scenarios if sc.get("event_type") == "Gen Trip"), {})
-                    load_trip_sc = next((sc for sc in dyn_scenarios if sc.get("event_type") == "Load Trip"), {})
-                    line_trip_sc = next((sc for sc in dyn_scenarios if sc.get("event_type") == "Line Trip"), {})
-                    n2_line_sc = next((sc for sc in dyn_scenarios if sc.get("event_type") == "N-2 Line Trip"), None)
+                sc_code = sc_target.get("code", "DYN-XX")
+                event_type = sc_target.get("event_type", "SMR Trip")
+                status = sc_target.get("status", "COMPLIANT")
+                nadir = float(sc_target.get("freq_nadir_hz", 49.15))
 
-                    t_smr, f_smr, v_kv_smr, v_pu_smr, nf_smr, nkv_smr, p_smr, q_smr, live_smr = get_curve_data(smr_trip_sc, 0.85)
-                    t_gen, f_gen, v_kv_gen, v_pu_gen, nf_gen, nkv_gen, p_gen, q_gen, live_gen = get_curve_data(gen_trip_sc, 0.65)
-                    t_load, f_load, v_kv_load, v_pu_load, nf_load, nkv_load, p_load, q_load, live_load = get_curve_data(load_trip_sc, 0.55, is_rise=True)
-                    t_line, f_line, v_kv_line, v_pu_line, nf_line, nkv_line, p_line, q_line, live_line = get_curve_data(line_trip_sc, 0.40)
+                is_load_trip = "load" in event_type.lower()
+                def_drop = 0.85 if "smr" in event_type.lower() else (0.65 if "gen" in event_type.lower() else (0.55 if is_load_trip else (0.52 if "n-2" in event_type.lower() else 0.40)))
+                t, f_curve, v_kv_curve, v_pu_curve, nom_f, nom_kv, p_curve, q_curve, is_live = get_curve_data(sc_target, default_drop=def_drop, is_rise=is_load_trip)
 
-                    bus_smr = smr_trip_sc.get("monitored_bus_name") or smr_trip_sc.get("target_bus") or "PCC Bus"
-                    bus_gen = gen_trip_sc.get("monitored_bus_name") or gen_trip_sc.get("target_bus") or "PCC Bus"
-                    bus_load = load_trip_sc.get("monitored_bus_name") or load_trip_sc.get("target_bus") or "Load Bus"
-                    bus_line = line_trip_sc.get("monitored_bus_name") or line_trip_sc.get("target_bus") or "Line Bus"
+                if sc_target.get("sim_success") is False or status == "SIMULATION ERROR" or len(t) == 0:
+                    err_txt = sc_target.get("sim_error") or sc_target.get("failure_reason") or "PowerFactory RMS simulation failed to execute or converge."
+                    for ax, ttl in [
+                        (ax_df, f"[{sc_code}] Frequency f(t) — SIMULATION ERROR"),
+                        (ax_dv, f"[{sc_code}] Voltage V(t) — SIMULATION ERROR"),
+                        (ax_dp, f"[{sc_code}] Active Power P(t) — SIMULATION ERROR"),
+                        (ax_dq, f"[{sc_code}] Reactive Power Q(t) — SIMULATION ERROR"),
+                    ]:
+                        ax.set_title(ttl, color="#EF4444", fontsize=8.5, fontweight="bold")
+                        ax.text(
+                            0.5, 0.5,
+                            f"[SIMULATION ERROR] PowerFactory Dynamic Simulation Failed for [{sc_code}]\n{err_txt}\n(No transient waveform generated)",
+                            transform=ax.transAxes, ha="center", va="center",
+                            color="#EF4444", fontsize=8.5, fontweight="bold", wrap=True
+                        )
+                    fig_dyn.tight_layout()
+                    canvas_dyn.draw()
+                    return
 
-                    lbl_smr_leg = f"1. SMR Trip ({smr_label_name} @ {bus_smr}, {nkv_smr:.0f} kV)"
-                    lbl_gen_leg = f"2. Non-SMR Gen Trip ({gen_label_name} @ {bus_gen}, {nkv_gen:.0f} kV)"
-                    lbl_load_leg = f"3. Load Trip ({load_label_name} @ {bus_load}, {nkv_load:.0f} kV)"
-                    lbl_line_leg = f"4. N-1 Line Trip ({line_label_name} @ {bus_line}, {nkv_line:.0f} kV)"
-
-                    ref_nom_f = nf_smr if nf_smr > 0 else 50.0
-                    ref_min_f = round(0.98 * ref_nom_f, 2)
-
-                    ax_df.plot(t_smr, f_smr, color="#E53E3E", linewidth=1.8, label=lbl_smr_leg)
-                    ax_df.plot(t_gen, f_gen, color="#DD6B20", linewidth=1.6, linestyle="--", label=lbl_gen_leg)
-                    ax_df.plot(t_load, f_load, color="#3182CE", linewidth=1.6, linestyle="-.", label=lbl_load_leg)
-                    ax_df.plot(t_line, f_line, color="#805AD5", linewidth=1.6, linestyle=":", label=lbl_line_leg)
-
-                    ax_dv.plot(t_smr, v_kv_smr, color="#E53E3E", linewidth=1.8, label=lbl_smr_leg)
-                    ax_dv.plot(t_gen, v_kv_gen, color="#DD6B20", linewidth=1.6, linestyle="--", label=lbl_gen_leg)
-                    ax_dv.plot(t_load, v_kv_load, color="#3182CE", linewidth=1.6, linestyle="-.", label=lbl_load_leg)
-                    ax_dv.plot(t_line, v_kv_line, color="#805AD5", linewidth=1.6, linestyle=":", label=lbl_line_leg)
-
-                    ax_dp.plot(t_smr, p_smr, color="#E53E3E", linewidth=1.8, label=lbl_smr_leg)
-                    ax_dp.plot(t_gen, p_gen, color="#DD6B20", linewidth=1.6, linestyle="--", label=lbl_gen_leg)
-                    ax_dp.plot(t_load, p_load, color="#3182CE", linewidth=1.6, linestyle="-.", label=lbl_load_leg)
-                    ax_dp.plot(t_line, p_line, color="#805AD5", linewidth=1.6, linestyle=":", label=lbl_line_leg)
-
-                    ax_dq.plot(t_smr, q_smr, color="#E53E3E", linewidth=1.8, label=lbl_smr_leg)
-                    ax_dq.plot(t_gen, q_gen, color="#DD6B20", linewidth=1.6, linestyle="--", label=lbl_gen_leg)
-                    ax_dq.plot(t_load, q_load, color="#3182CE", linewidth=1.6, linestyle="-.", label=lbl_load_leg)
-                    ax_dq.plot(t_line, q_line, color="#805AD5", linewidth=1.6, linestyle=":", label=lbl_line_leg)
-
-                    nkv_set = {round(nkv_smr, 1), round(nkv_gen, 1), round(nkv_load, 1), round(nkv_line, 1)}
-
-                    if n2_line_sc is not None:
-                        t_n2, f_n2, v_kv_n2, v_pu_n2, nf_n2, nkv_n2, p_n2, q_n2, _ = get_curve_data(n2_line_sc, 0.52)
-                        bus_n2 = n2_line_sc.get("monitored_bus_name") or n2_line_sc.get("target_bus") or "Line Bus"
-                        # If Bus 2 is present and has a deeper voltage dip, use Bus 2 for the worst-case overlay curve
-                        if (
-                            n2_line_sc.get("monitored_bus_2_name")
-                            and len(n2_line_sc.get("voltage_2_kv", [])) == len(t_n2)
-                            and len(n2_line_sc.get("frequency_2_hz", [])) == len(t_n2)
-                        ):
-                            v2_pu_arr = np.array(n2_line_sc.get("voltage_2_pu", []), dtype=float)
-                            if len(v2_pu_arr) == len(t_n2) and float(np.min(v2_pu_arr)) < float(np.min(v_pu_n2)):
-                                bus_n2 = n2_line_sc["monitored_bus_2_name"]
-                                f_n2 = np.array(n2_line_sc["frequency_2_hz"], dtype=float)
-                                v_kv_n2 = np.array(n2_line_sc["voltage_2_kv"], dtype=float)
-                                nkv_n2 = float(n2_line_sc.get("nominal_voltage_2_kv", nkv_n2))
-                                p_n2 = np.array(n2_line_sc.get("active_power_2_mw", p_n2), dtype=float)
-                                q_n2 = np.array(n2_line_sc.get("reactive_power_2_mvar", q_n2), dtype=float)
-
-                        n2_elem_lbl = n2_line_sc.get("target_element") or f"{line_label_name} & {line_2_label_name}"
-                        lbl_n2_leg = f"5. N-2 Line Trip ({n2_elem_lbl} @ {bus_n2}, {nkv_n2:.0f} kV)"
-                        nkv_set.add(round(nkv_n2, 1))
-                        ax_df.plot(t_n2, f_n2, color="#10B981", linewidth=1.8, linestyle="-", label=lbl_n2_leg)
-                        ax_dv.plot(t_n2, v_kv_n2, color="#10B981", linewidth=1.8, linestyle="-", label=lbl_n2_leg)
-                        ax_dp.plot(t_n2, p_n2, color="#10B981", linewidth=1.8, linestyle="-", label=lbl_n2_leg)
-                        ax_dq.plot(t_n2, q_n2, color="#10B981", linewidth=1.8, linestyle="-", label=lbl_n2_leg)
-
-                    ax_df.axhline(ref_nom_f, color="gray", linestyle="--", alpha=0.5, label=f"{ref_nom_f:.1f} Hz Nominal")
-                    ax_df.axhline(ref_min_f, color="red", linestyle=":", label=f"{ref_min_f:.2f} Hz Min Limit")
-                    ax_df.set_xlabel("Time (s)", color=txt_col, fontsize=7)
-                    ax_df.set_ylabel("Frequency (Hz)", color=txt_col, fontsize=7)
-                    ax_df.set_title("Frequency f(t) [Hz] — Overlay", color=txt_col, fontsize=8, fontweight="bold")
-                    ax_df.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=5.8)
-
-                    if len(nkv_set) == 1:
-                        ax_dv.axhline(nkv_smr, color="gray", linestyle="--", alpha=0.5, label=f"{nkv_smr:.1f} kV Nominal (1.0 p.u.)")
-                        ax_dv.axhline(0.90 * nkv_smr, color="orange", linestyle=":", label=f"{0.90*nkv_smr:.1f} kV Limit (0.90 p.u.)")
-                    ax_dv.set_xlabel("Time (s)", color=txt_col, fontsize=7)
-                    ax_dv.set_ylabel("Voltage (kV)", color=txt_col, fontsize=7)
-                    ax_dv.set_title("Voltage V(t) [kV] — Overlay", color=txt_col, fontsize=8, fontweight="bold")
-                    ax_dv.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=5.8)
-
-                    ax_dp.set_xlabel("Time (s)", color=txt_col, fontsize=7)
-                    ax_dp.set_ylabel("Active Power (MW)", color=txt_col, fontsize=7)
-                    ax_dp.set_title("Active Power P(t) [MW] — Overlay", color=txt_col, fontsize=8, fontweight="bold")
-                    ax_dp.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=5.8)
-
-                    ax_dq.set_xlabel("Time (s)", color=txt_col, fontsize=7)
-                    ax_dq.set_ylabel("Reactive Power (MVAR)", color=txt_col, fontsize=7)
-                    ax_dq.set_title("Reactive Power Q(t) [MVAR] — Overlay", color=txt_col, fontsize=8, fontweight="bold")
-                    ax_dq.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=5.8)
-
+                if event_type == "SMR Trip":
+                    curve_col = "#E53E3E"
+                elif event_type == "Gen Trip":
+                    curve_col = "#DD6B20"
+                elif event_type == "Load Trip":
+                    curve_col = "#3182CE"
+                elif event_type == "N-2 Line Trip":
+                    curve_col = "#10B981"
                 else:
-                    # INDIVIDUAL SCENARIO DETAILED TRANSIENT VIEW
-                    sc_target = next((sc for sc in dyn_scenarios if sc.get("code") == code_sel), dyn_scenarios[0])
-                    sc_code = sc_target.get("code", "DYN-XX")
-                    event_type = sc_target.get("event_type", "SMR Trip")
-                    with_smr = sc_target.get("with_smr", True)
-                    load_factor = float(sc_target.get("load_factor", 1.0))
-                    status = sc_target.get("status", "COMPLIANT")
-                    nadir = float(sc_target.get("freq_nadir_hz", 49.15))
+                    curve_col = "#805AD5"
 
-                    is_load_trip = "load" in event_type.lower()
-                    def_drop = 0.85 if "smr" in event_type.lower() else (0.65 if "gen" in event_type.lower() else (0.55 if is_load_trip else (0.52 if "n-2" in event_type.lower() else 0.40)))
-                    t, f_curve, v_kv_curve, v_pu_curve, nom_f, nom_kv, p_curve, q_curve, is_live = get_curve_data(sc_target, default_drop=def_drop, is_rise=is_load_trip)
+                p_base = float(p_curve[0]) if len(p_curve) > 0 else 100.0
+                q_base = float(q_curve[0]) if len(q_curve) > 0 else 30.0
 
-                    if event_type == "SMR Trip":
-                        curve_col = "#E53E3E"
-                    elif event_type == "Gen Trip":
-                        curve_col = "#DD6B20"
-                    elif event_type == "Load Trip":
-                        curve_col = "#3182CE"
-                    elif event_type == "N-2 Line Trip":
-                        curve_col = "#10B981"
-                    else:
-                        curve_col = "#805AD5"
+                bus_name = sc_target.get("monitored_bus_name") or sc_target.get("target_bus") or "PCC Bus"
+                target_elem_label = sc_target.get("target_element") or event_type
+                pq_elem_label = sc_target.get("pq_measured_element") or target_elem_label
 
-                    p_base = float(p_curve[0]) if len(p_curve) > 0 else 100.0
-                    q_base = float(q_curve[0]) if len(q_curve) > 0 else 30.0
+                raw_multi_bus = sc_target.get("multi_bus_series") or []
+                valid_multi_bus = [
+                    mb for mb in raw_multi_bus
+                    if len(mb.get("frequency_hz", [])) == len(t) and len(mb.get("voltage_kv", [])) == len(t)
+                ]
+                has_multi_bus = len(valid_multi_bus) >= 2
 
-                    # Retrieve the specific monitored bus and P/Q measured element at that bus:
-                    bus_name = sc_target.get("monitored_bus_name") or sc_target.get("target_bus") or "PCC Bus"
-                    target_elem_label = sc_target.get("target_element") or event_type
-                    pq_elem_label = sc_target.get("pq_measured_element") or target_elem_label
+                bus_2_name = sc_target.get("monitored_bus_2_name")
+                has_bus_2 = (
+                    not has_multi_bus
+                    and bool(bus_2_name)
+                    and bus_2_name != bus_name
+                    and len(sc_target.get("frequency_2_hz", [])) == len(t)
+                    and len(sc_target.get("voltage_2_kv", [])) == len(t)
+                )
+                curve_2_col = "#0EA5E9" if self.is_dark else "#0284C7"
+                multi_palette = ["#3182CE", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6", "#06B6D4", "#EF4444", "#84CC16"]
+                multi_styles = ["-", "--", "-.", ":", "-", "--", "-.", ":"]
 
-                    # Check if this N-2 scenario monitored a second separate bus (Idea 1 Dual-Curve View)
-                    bus_2_name = sc_target.get("monitored_bus_2_name")
-                    has_bus_2 = (
-                        bool(bus_2_name)
-                        and bus_2_name != bus_name
-                        and len(sc_target.get("frequency_2_hz", [])) == len(t)
-                        and len(sc_target.get("voltage_2_kv", [])) == len(t)
+                selected_keys = combo_dyn_gen_select.get_selected_keys() or ["__DEFAULT__"]
+                only_default_selected = (selected_keys == ["__DEFAULT__"])
+
+                fc_ms = float(sc_target.get("fault_clearing_time_ms", 120.0) or 120.0)
+                min_f_limit = round(0.98 * nom_f, 2)
+                max_f_limit = round(1.02 * nom_f, 2)
+
+                # If user selected specific generator(s) (with or without Default), build unified multi-series list across all 4 subplots
+                if not only_default_selected:
+                    custom_series = []
+                    if "__DEFAULT__" in selected_keys:
+                        if has_multi_bus:
+                            for mb in valid_multi_bus:
+                                mb_nm = str(mb.get("bus_name", "Bus"))
+                                mb_nom_kv = float(mb.get("nominal_voltage_kv", nom_kv))
+                                mb_v_kv = np.array(mb["voltage_kv"], dtype=float)
+                                mb_v_pu = np.array(mb.get("voltage_pu", []), dtype=float)
+                                if len(mb_v_pu) != len(t):
+                                    mb_v_pu = mb_v_kv / max(1.0, mb_nom_kv)
+                                custom_series.append({
+                                    "short_name": f"Default ({mb_nm})",
+                                    "f_label": f"f(t) [Default] at {mb_nm}",
+                                    "v_label": f"V(t) [Default] at {mb_nm} ({mb_nom_kv:.0f} kV)",
+                                    "pq_bus": mb_nm,
+                                    "pq_elem": str(mb.get("pq_measured_element") or mb_nm),
+                                    "nom_kv": mb_nom_kv,
+                                    "f_curve": np.array(mb["frequency_hz"], dtype=float),
+                                    "v_kv_curve": mb_v_kv,
+                                    "v_pu_curve": mb_v_pu,
+                                    "p_curve": np.array(mb.get("active_power_mw", p_curve), dtype=float),
+                                    "q_curve": np.array(mb.get("reactive_power_mvar", q_curve), dtype=float),
+                                })
+                        else:
+                            custom_series.append({
+                                "short_name": f"Default ({pq_elem_label})",
+                                "f_label": f"f(t) [Default] at {bus_name}",
+                                "v_label": f"V(t) [Default] at {bus_name} ({nom_kv:.0f} kV)",
+                                "pq_bus": bus_name,
+                                "pq_elem": f"[Default] {pq_elem_label}",
+                                "nom_kv": nom_kv,
+                                "f_curve": f_curve,
+                                "v_kv_curve": v_kv_curve,
+                                "v_pu_curve": v_pu_curve,
+                                "p_curve": p_curve,
+                                "q_curve": q_curve,
+                            })
+                            if has_bus_2:
+                                nom_kv_2 = float(sc_target.get("nominal_voltage_2_kv", nom_kv))
+                                v2_kv = np.array(sc_target["voltage_2_kv"], dtype=float)
+                                v2_pu = np.array(sc_target.get("voltage_2_pu", []), dtype=float)
+                                if len(v2_pu) != len(t):
+                                    v2_pu = v2_kv / max(1.0, nom_kv_2)
+                                custom_series.append({
+                                    "short_name": f"Default ({bus_2_name})",
+                                    "f_label": f"f(t) [Default] at {bus_2_name}",
+                                    "v_label": f"V(t) [Default] at {bus_2_name} ({nom_kv_2:.0f} kV)",
+                                    "pq_bus": bus_2_name,
+                                    "pq_elem": f"[Default] {sc_target.get('pq_measured_element_2') or bus_2_name}",
+                                    "nom_kv": nom_kv_2,
+                                    "f_curve": np.array(sc_target["frequency_2_hz"], dtype=float),
+                                    "v_kv_curve": v2_kv,
+                                    "v_pu_curve": v2_pu,
+                                    "p_curve": np.array(sc_target.get("active_power_2_mw", p_curve), dtype=float),
+                                    "q_curve": np.array(sc_target.get("reactive_power_2_mvar", q_curve), dtype=float),
+                                })
+
+                    for g_key in selected_keys:
+                        if g_key == "__DEFAULT__":
+                            continue
+                        g_info = gen_dyn_map.get(g_key)
+                        if not g_info:
+                            continue
+                        g_bus = str(g_info.get("bus_name") or bus_name)
+                        g_nom_kv = float(g_info.get("nominal_voltage_kv", nom_kv) or nom_kv)
+                        custom_series.append({
+                            "short_name": g_key,
+                            "f_label": f"f(t) — {g_key} @ {g_bus}",
+                            "v_label": f"V(t) — {g_key} @ {g_bus} ({g_nom_kv:.0f} kV)",
+                            "pq_bus": g_bus,
+                            "pq_elem": g_key,
+                            "nom_kv": g_nom_kv,
+                            "f_curve": np.array(g_info["frequency_hz"], dtype=float),
+                            "v_kv_curve": np.array(g_info["voltage_kv"], dtype=float),
+                            "v_pu_curve": np.array(g_info["voltage_pu"], dtype=float),
+                            "p_curve": np.array(g_info["active_power_mw"], dtype=float),
+                            "q_curve": np.array(g_info["reactive_power_mvar"], dtype=float),
+                        })
+
+                    if custom_series:
+                        s_names = [s["short_name"] for s in custom_series]
+                        sel_title_str = ", ".join(s_names[:4]) + (f" (+{len(s_names)-4} more)" if len(s_names) > 4 else "")
+                        leg_fs = 6.0 if len(custom_series) > 2 else 6.5
+
+                        # 1. Frequency f(t)
+                        t_nadir_best, actual_nadir_best = 1.15, None
+                        for idx_s, s in enumerate(custom_series):
+                            col_s = multi_palette[idx_s % len(multi_palette)] if len(custom_series) > 1 else curve_col
+                            ls_s = multi_styles[idx_s % len(multi_styles)]
+                            sf = s["f_curve"]
+                            if len(sf) == len(t):
+                                ax_df.plot(t, sf, color=col_s, linewidth=1.9, linestyle=ls_s, label=s["f_label"])
+                                _, s_tn, s_fn = find_transient_nadir(t, sf, event_type=event_type, fault_clearing_time_ms=fc_ms)
+                                if actual_nadir_best is None or (is_load_trip and s_fn > actual_nadir_best) or (not is_load_trip and s_fn < actual_nadir_best):
+                                    actual_nadir_best = s_fn
+                                    t_nadir_best = s_tn
+                        if actual_nadir_best is None:
+                            actual_nadir_best = nadir
+                        ax_df.axhline(nom_f, color="gray", linestyle="--", alpha=0.6, label=f"{nom_f:.1f} Hz Nominal")
+                        if is_load_trip:
+                            ax_df.axhline(max_f_limit, color="red", linestyle=":", label=f"{max_f_limit:.2f} Hz Limit (+2%)")
+                        else:
+                            ax_df.axhline(min_f_limit, color="red", linestyle=":", label=f"{min_f_limit:.2f} Hz Limit (-2%)")
+                        ax_df.plot([t_nadir_best], [actual_nadir_best], 'ro', markersize=6, label=f"Nadir/Peak: {actual_nadir_best:.2f} Hz")
+                        ax_df.set_xlabel("Time (s)", color=txt_col, fontsize=7.5)
+                        ax_df.set_ylabel("Frequency (Hz)", color=txt_col, fontsize=7.5)
+                        ax_df.set_title(f"[{sc_code}] Frequency f(t) — {sel_title_str}", color=txt_col, fontsize=8.5, fontweight="bold")
+                        ax_df.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=leg_fs)
+
+                        # 2. Voltage V(t)
+                        ref_nom_kv = float(custom_series[0]["nom_kv"])
+                        v_min_kv_best, v_min_pu_best, t_vmin_best = ref_nom_kv, 999.0, 1.0
+                        for idx_s, s in enumerate(custom_series):
+                            col_s = multi_palette[idx_s % len(multi_palette)] if len(custom_series) > 1 else curve_col
+                            ls_s = multi_styles[idx_s % len(multi_styles)]
+                            sv_kv = s["v_kv_curve"]
+                            sv_pu = s["v_pu_curve"]
+                            s_nom_kv = float(s["nom_kv"])
+                            if len(sv_kv) == len(t):
+                                ax_dv.plot(t, sv_kv, color=col_s, linewidth=1.9, linestyle=ls_s, label=s["v_label"])
+                                s_v_idx = int(np.argmin(sv_kv))
+                                s_pu_val = float(sv_pu[s_v_idx]) if len(sv_pu) > s_v_idx else (float(sv_kv[s_v_idx]) / max(1.0, s_nom_kv))
+                                if s_pu_val < v_min_pu_best:
+                                    v_min_pu_best = s_pu_val
+                                    v_min_kv_best = float(sv_kv[s_v_idx])
+                                    t_vmin_best = float(t[s_v_idx])
+                        if v_min_pu_best > 100.0:
+                            v_min_pu_best = 1.0
+                        ax_dv.axhline(ref_nom_kv, color="gray", linestyle="--", alpha=0.6, label=f"{ref_nom_kv:.1f} kV Nominal")
+                        ax_dv.axhline(0.90 * ref_nom_kv, color="orange", linestyle=":", label=f"{0.90*ref_nom_kv:.1f} kV Limit (0.90 p.u.)")
+                        ax_dv.plot([t_vmin_best], [v_min_kv_best], 'o', color="#F59E0B", markersize=5, label=f"V_min: {v_min_kv_best:.2f} kV ({v_min_pu_best:.3f} p.u.)")
+                        ax_dv.set_xlabel("Time (s)", color=txt_col, fontsize=7.5)
+                        ax_dv.set_ylabel("Voltage (kV)", color=txt_col, fontsize=7.5)
+                        ax_dv.set_title(f"[{sc_code}] Voltage V(t) — {sel_title_str}", color=txt_col, fontsize=8.5, fontweight="bold")
+                        ax_dv.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=leg_fs)
+
+                        # 3. Active Power P(t)
+                        for idx_s, s in enumerate(custom_series):
+                            col_s = multi_palette[idx_s % len(multi_palette)] if len(custom_series) > 1 else curve_col
+                            ls_s = multi_styles[idx_s % len(multi_styles)]
+                            sp = s["p_curve"]
+                            if len(sp) == len(t):
+                                sp0 = float(sp[0]) if len(sp) > 0 else 0.0
+                                ax_dp.plot(t, sp, color=col_s, linewidth=1.9, linestyle=ls_s, label=f"P(t) @ {s['pq_bus']}: {s['pq_elem']} ({sp0:.1f} MW)")
+                        ax_dp.set_xlabel("Time (s)", color=txt_col, fontsize=7.5)
+                        ax_dp.set_ylabel("Active Power (MW)", color=txt_col, fontsize=7.5)
+                        ax_dp.set_title(f"[{sc_code}] Active Power P(t) — {sel_title_str}", color=txt_col, fontsize=8.5, fontweight="bold")
+                        ax_dp.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=leg_fs)
+
+                        # 4. Reactive Power Q(t)
+                        for idx_s, s in enumerate(custom_series):
+                            col_s = multi_palette[idx_s % len(multi_palette)] if len(custom_series) > 1 else curve_col
+                            ls_s = multi_styles[idx_s % len(multi_styles)]
+                            sq = s["q_curve"]
+                            if len(sq) == len(t):
+                                sq0 = float(sq[0]) if len(sq) > 0 else 0.0
+                                ax_dq.plot(t, sq, color=col_s, linewidth=1.9, linestyle=ls_s, label=f"Q(t) @ {s['pq_bus']}: {s['pq_elem']} ({sq0:.1f} MVAR)")
+                        ax_dq.set_xlabel("Time (s)", color=txt_col, fontsize=7.5)
+                        ax_dq.set_ylabel("Reactive Power (MVAR)", color=txt_col, fontsize=7.5)
+                        ax_dq.set_title(f"[{sc_code}] Reactive Power Q(t) — {sel_title_str}", color=txt_col, fontsize=8.5, fontweight="bold")
+                        ax_dq.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=leg_fs)
+
+                        fig_dyn.tight_layout()
+                        canvas_dyn.draw()
+                        return
+
+                if has_multi_bus:
+                    all_b_names = [str(mb.get("bus_name", "Bus")) for mb in valid_multi_bus]
+                    title_bus_str = ", ".join(all_b_names[:4]) + (f" (+{len(all_b_names)-4} more)" if len(all_b_names) > 4 else "")
+                elif has_bus_2:
+                    title_bus_str = f"{bus_name} & {bus_2_name}"
+                else:
+                    title_bus_str = bus_name
+
+                # 1. Frequency f(t) in Hz (Option B: First real post-disturbance transient turning point)
+                fc_ms = float(sc_target.get("fault_clearing_time_ms", 120.0) or 120.0)
+                if len(f_curve) > 0:
+                    nadir_idx, t_nadir, actual_nadir = find_transient_nadir(
+                        t, f_curve, event_type=event_type, fault_clearing_time_ms=fc_ms
                     )
-                    curve_2_col = "#0EA5E9" if self.is_dark else "#0284C7"
+                else:
+                    nadir_idx, t_nadir, actual_nadir = 0, 1.15, nadir
+                min_f_limit = round(0.98 * nom_f, 2)
+                max_f_limit = round(1.02 * nom_f, 2)
 
-                    # 1. Frequency f(t) in Hz
-                    nadir_idx = int(np.argmax(f_curve)) if is_load_trip else int(np.argmin(f_curve))
-                    actual_nadir = float(f_curve[nadir_idx]) if len(f_curve) > 0 else nadir
-                    t_nadir = float(t[nadir_idx]) if len(t) > nadir_idx else 1.15
-                    min_f_limit = round(0.98 * nom_f, 2)
-
+                if has_multi_bus:
+                    for idx_mb, mb in enumerate(valid_multi_bus):
+                        mb_name = str(mb.get("bus_name", f"Bus {idx_mb+1}"))
+                        mb_f = np.array(mb["frequency_hz"], dtype=float)
+                        col_mb = multi_palette[idx_mb % len(multi_palette)]
+                        ls_mb = multi_styles[idx_mb % len(multi_styles)]
+                        ax_df.plot(t, mb_f, color=col_mb, linewidth=1.8, linestyle=ls_mb, label=f"f(t) at {mb_name}")
+                        _, mb_t_nadir, mb_f_nadir = find_transient_nadir(
+                            t, mb_f, event_type=event_type, fault_clearing_time_ms=fc_ms
+                        )
+                        if (is_load_trip and mb_f_nadir > actual_nadir) or (not is_load_trip and mb_f_nadir < actual_nadir):
+                            actual_nadir = mb_f_nadir
+                            t_nadir = mb_t_nadir
+                else:
                     ax_df.plot(t, f_curve, color=curve_col, linewidth=2.0, label=f"f(t) at {bus_name}")
                     if has_bus_2:
                         f2_curve = np.array(sc_target["frequency_2_hz"], dtype=float)
                         ax_df.plot(t, f2_curve, color=curve_2_col, linewidth=1.8, linestyle="--", label=f"f(t) at {bus_2_name}")
-                        nadir2_idx = int(np.argmin(f2_curve))
-                        if float(f2_curve[nadir2_idx]) < actual_nadir:
-                            actual_nadir = float(f2_curve[nadir2_idx])
-                            t_nadir = float(t[nadir2_idx])
-                    ax_df.axhline(nom_f, color="gray", linestyle="--", alpha=0.6, label=f"{nom_f:.1f} Hz Nominal")
+                        _, t2_nadir, f2_nadir = find_transient_nadir(
+                            t, f2_curve, event_type=event_type, fault_clearing_time_ms=fc_ms
+                        )
+                        if f2_nadir < actual_nadir:
+                            actual_nadir = f2_nadir
+                            t_nadir = t2_nadir
+
+                ax_df.axhline(nom_f, color="gray", linestyle="--", alpha=0.6, label=f"{nom_f:.1f} Hz Nominal")
+                if is_load_trip:
+                    ax_df.axhline(max_f_limit, color="red", linestyle=":", label=f"{max_f_limit:.2f} Hz Limit (+2%)")
+                else:
                     ax_df.axhline(min_f_limit, color="red", linestyle=":", label=f"{min_f_limit:.2f} Hz Limit (-2%)")
-                    ax_df.plot([t_nadir], [actual_nadir], 'ro', markersize=6, label=f"Nadir/Peak: {actual_nadir:.2f} Hz")
-                    ax_df.set_xlabel("Time (s)", color=txt_col, fontsize=7)
-                    ax_df.set_ylabel("Frequency (Hz)", color=txt_col, fontsize=7)
-                    title_bus_str = f"{bus_name} & {bus_2_name}" if has_bus_2 else bus_name
-                    ax_df.set_title(f"[{sc_code}] Frequency f(t) — {title_bus_str}", color=txt_col, fontsize=8, fontweight="bold")
-                    ax_df.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6.2)
+                ax_df.plot([t_nadir], [actual_nadir], 'ro', markersize=6, label=f"Nadir/Peak: {actual_nadir:.2f} Hz")
+                ax_df.set_xlabel("Time (s)", color=txt_col, fontsize=7.5)
+                ax_df.set_ylabel("Frequency (Hz)", color=txt_col, fontsize=7.5)
+                ax_df.set_title(f"[{sc_code}] Frequency f(t) — {title_bus_str}", color=txt_col, fontsize=8.5, fontweight="bold")
+                ax_df.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6.0 if has_multi_bus else 6.5)
 
-                    # 2. Voltage V(t) in kV
-                    v_min_idx = int(np.argmin(v_kv_curve)) if len(v_kv_curve) > 0 else 0
-                    v_min_kv = float(v_kv_curve[v_min_idx]) if len(v_kv_curve) > 0 else nom_kv
-                    v_min_pu = float(v_pu_curve[v_min_idx]) if len(v_pu_curve) > 0 else 1.0
-                    t_vmin = float(t[v_min_idx]) if len(t) > v_min_idx else 1.0
+                # 2. Voltage V(t) in kV
+                v_min_idx = int(np.argmin(v_kv_curve)) if len(v_kv_curve) > 0 else 0
+                v_min_kv = float(v_kv_curve[v_min_idx]) if len(v_kv_curve) > 0 else nom_kv
+                v_min_pu = float(v_pu_curve[v_min_idx]) if len(v_pu_curve) > 0 else 1.0
+                t_vmin = float(t[v_min_idx]) if len(t) > v_min_idx else 1.0
 
+                if has_multi_bus:
+                    for idx_mb, mb in enumerate(valid_multi_bus):
+                        mb_name = str(mb.get("bus_name", f"Bus {idx_mb+1}"))
+                        mb_v_kv = np.array(mb["voltage_kv"], dtype=float)
+                        mb_v_pu = np.array(mb.get("voltage_pu", []), dtype=float)
+                        mb_nom_kv = float(mb.get("nominal_voltage_kv", nom_kv))
+                        col_mb = multi_palette[idx_mb % len(multi_palette)]
+                        ls_mb = multi_styles[idx_mb % len(multi_styles)]
+                        ax_dv.plot(t, mb_v_kv, color=col_mb, linewidth=1.8, linestyle=ls_mb, label=f"V(t) at {mb_name} ({mb_nom_kv:.0f} kV)")
+                        mb_v_idx = int(np.argmin(mb_v_kv))
+                        mb_pu_val = float(mb_v_pu[mb_v_idx]) if len(mb_v_pu) > mb_v_idx else (float(mb_v_kv[mb_v_idx]) / max(1.0, mb_nom_kv))
+                        if mb_pu_val < v_min_pu:
+                            v_min_kv = float(mb_v_kv[mb_v_idx])
+                            v_min_pu = mb_pu_val
+                            t_vmin = float(t[mb_v_idx])
+                else:
                     ax_dv.plot(t, v_kv_curve, color=curve_col, linewidth=2.0, label=f"V(t) at {bus_name} ({nom_kv:.0f} kV)")
                     if has_bus_2:
                         v2_kv_curve = np.array(sc_target["voltage_2_kv"], dtype=float)
@@ -1464,51 +2109,130 @@ class DashboardPage(QScrollArea):
                             v_min_kv = float(v2_kv_curve[v2_min_idx])
                             v_min_pu = v2_min_pu
                             t_vmin = float(t[v2_min_idx])
-                    ax_dv.axhline(nom_kv, color="gray", linestyle="--", alpha=0.6, label=f"{nom_kv:.1f} kV Nominal")
-                    ax_dv.axhline(0.90 * nom_kv, color="orange", linestyle=":", label=f"{0.90*nom_kv:.1f} kV Limit (0.90 p.u.)")
-                    ax_dv.plot([t_vmin], [v_min_kv], 'o', color="#F59E0B", markersize=5, label=f"V_min: {v_min_kv:.2f} kV ({v_min_pu:.3f} p.u.)")
-                    ax_dv.set_xlabel("Time (s)", color=txt_col, fontsize=7)
-                    ax_dv.set_ylabel("Voltage (kV)", color=txt_col, fontsize=7)
-                    ax_dv.set_title(f"[{sc_code}] Voltage V(t) — {title_bus_str}", color=txt_col, fontsize=8, fontweight="bold")
-                    ax_dv.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6.2)
 
-                    # 3. Active Power P(t) at Monitored Bus(es)
+                ax_dv.axhline(nom_kv, color="gray", linestyle="--", alpha=0.6, label=f"{nom_kv:.1f} kV Nominal")
+                ax_dv.axhline(0.90 * nom_kv, color="orange", linestyle=":", label=f"{0.90*nom_kv:.1f} kV Limit (0.90 p.u.)")
+                ax_dv.plot([t_vmin], [v_min_kv], 'o', color="#F59E0B", markersize=5, label=f"V_min: {v_min_kv:.2f} kV ({v_min_pu:.3f} p.u.)")
+                ax_dv.set_xlabel("Time (s)", color=txt_col, fontsize=7.5)
+                ax_dv.set_ylabel("Voltage (kV)", color=txt_col, fontsize=7.5)
+                ax_dv.set_title(f"[{sc_code}] Voltage V(t) — {title_bus_str}", color=txt_col, fontsize=8.5, fontweight="bold")
+                ax_dv.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6.0 if has_multi_bus else 6.5)
+
+                # 3. Active Power P(t) at Monitored Bus(es)
+                if has_multi_bus:
+                    for idx_mb, mb in enumerate(valid_multi_bus):
+                        mb_name = str(mb.get("bus_name", f"Bus {idx_mb+1}"))
+                        mb_p = np.array(mb.get("active_power_mw", []), dtype=float)
+                        if len(mb_p) == len(t):
+                            mb_p_base = float(mb_p[0]) if len(mb_p) > 0 else 0.0
+                            mb_pq_lbl = mb.get("pq_measured_element") or mb_name
+                            col_mb = multi_palette[idx_mb % len(multi_palette)]
+                            ls_mb = multi_styles[idx_mb % len(multi_styles)]
+                            ax_dp.plot(t, mb_p, color=col_mb, linewidth=1.8, linestyle=ls_mb, label=f"P(t) @ {mb_name}: {mb_pq_lbl} ({mb_p_base:.1f} MW)")
+                else:
                     ax_dp.plot(t, p_curve, color=curve_col, linewidth=2.0, label=f"P(t) @ {bus_name}: {pq_elem_label} ({p_base:.1f} MW)")
                     if has_bus_2 and len(sc_target.get("active_power_2_mw", [])) == len(t):
                         p2_curve = np.array(sc_target["active_power_2_mw"], dtype=float)
                         p2_base = float(p2_curve[0]) if len(p2_curve) > 0 else 0.0
                         pq2_lbl = sc_target.get("pq_measured_element_2") or bus_2_name
                         ax_dp.plot(t, p2_curve, color=curve_2_col, linewidth=1.8, linestyle="--", label=f"P(t) @ {bus_2_name}: {pq2_lbl} ({p2_base:.1f} MW)")
-                    ax_dp.set_xlabel("Time (s)", color=txt_col, fontsize=7)
-                    ax_dp.set_ylabel("Active Power (MW)", color=txt_col, fontsize=7)
-                    ax_dp.set_title(
-                        f"[{sc_code}] Active Power P(t) — {title_bus_str}" if has_bus_2 else f"[{sc_code}] Active Power P(t) — {bus_name} ({pq_elem_label})",
-                        color=txt_col, fontsize=8, fontweight="bold"
-                    )
-                    ax_dp.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6.2)
+                ax_dp.set_xlabel("Time (s)", color=txt_col, fontsize=7.5)
+                ax_dp.set_ylabel("Active Power (MW)", color=txt_col, fontsize=7.5)
+                ax_dp.set_title(
+                    f"[{sc_code}] Active Power P(t) — {title_bus_str}" if (has_multi_bus or has_bus_2) else f"[{sc_code}] Active Power P(t) — {bus_name} ({pq_elem_label})",
+                    color=txt_col, fontsize=8.5, fontweight="bold"
+                )
+                ax_dp.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6.0 if has_multi_bus else 6.5)
 
-                    # 4. Reactive Power Q(t) at Monitored Bus(es)
+                # 4. Reactive Power Q(t) at Monitored Bus(es)
+                if has_multi_bus:
+                    for idx_mb, mb in enumerate(valid_multi_bus):
+                        mb_name = str(mb.get("bus_name", f"Bus {idx_mb+1}"))
+                        mb_q = np.array(mb.get("reactive_power_mvar", []), dtype=float)
+                        if len(mb_q) == len(t):
+                            mb_q_base = float(mb_q[0]) if len(mb_q) > 0 else 0.0
+                            mb_pq_lbl = mb.get("pq_measured_element") or mb_name
+                            col_mb = multi_palette[idx_mb % len(multi_palette)]
+                            ls_mb = multi_styles[idx_mb % len(multi_styles)]
+                            ax_dq.plot(t, mb_q, color=col_mb, linewidth=1.8, linestyle=ls_mb, label=f"Q(t) @ {mb_name}: {mb_pq_lbl} ({mb_q_base:.1f} MVAR)")
+                else:
                     ax_dq.plot(t, q_curve, color=curve_col, linewidth=2.0, label=f"Q(t) @ {bus_name}: {pq_elem_label} ({q_base:.1f} MVAR)")
                     if has_bus_2 and len(sc_target.get("reactive_power_2_mvar", [])) == len(t):
                         q2_curve = np.array(sc_target["reactive_power_2_mvar"], dtype=float)
                         q2_base = float(q2_curve[0]) if len(q2_curve) > 0 else 0.0
                         pq2_lbl = sc_target.get("pq_measured_element_2") or bus_2_name
                         ax_dq.plot(t, q2_curve, color=curve_2_col, linewidth=1.8, linestyle="--", label=f"Q(t) @ {bus_2_name}: {pq2_lbl} ({q2_base:.1f} MVAR)")
-                    ax_dq.set_xlabel("Time (s)", color=txt_col, fontsize=7)
-                    ax_dq.set_ylabel("Reactive Power (MVAR)", color=txt_col, fontsize=7)
-                    ax_dq.set_title(
-                        f"[{sc_code}] Reactive Power Q(t) — {title_bus_str}" if has_bus_2 else f"[{sc_code}] Reactive Power Q(t) — {bus_name} ({pq_elem_label})",
-                        color=txt_col, fontsize=8, fontweight="bold"
-                    )
-                    ax_dq.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6.2)
+                ax_dq.set_xlabel("Time (s)", color=txt_col, fontsize=7.5)
+                ax_dq.set_ylabel("Reactive Power (MVAR)", color=txt_col, fontsize=7.5)
+                ax_dq.set_title(
+                    f"[{sc_code}] Reactive Power Q(t) — {title_bus_str}" if (has_multi_bus or has_bus_2) else f"[{sc_code}] Reactive Power Q(t) — {bus_name} ({pq_elem_label})",
+                    color=txt_col, fontsize=8.5, fontweight="bold"
+                )
+                ax_dq.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6.0 if has_multi_bus else 6.5)
 
                 fig_dyn.tight_layout()
                 canvas_dyn.draw()
 
+            current_dyn_state = {"sc_target": None, "gen_dyn_map": {}}
+
+            def update_detailed_dyn_view(index):
+                if not dyn_scenarios:
+                    return
+                code_sel = combo_dyn_select.itemData(index)
+                sc_target = next((sc for sc in dyn_scenarios if sc.get("code") == code_sel), dyn_scenarios[0])
+                event_type = sc_target.get("event_type", "SMR Trip")
+                is_load_trip = "load" in event_type.lower()
+                def_drop = 0.85 if "smr" in event_type.lower() else (0.65 if "gen" in event_type.lower() else (0.55 if is_load_trip else (0.52 if "n-2" in event_type.lower() else 0.40)))
+                t, f_curve, v_kv_curve, v_pu_curve, nom_f, nom_kv, p_curve, q_curve, _ = get_curve_data(sc_target, default_drop=def_drop, is_rise=is_load_trip)
+
+                gen_dyn_map = resolve_scenario_generator_dynamics(sc_target, t, f_curve, v_pu_curve, nom_f, nom_kv)
+                current_dyn_state["sc_target"] = sc_target
+                current_dyn_state["gen_dyn_map"] = gen_dyn_map
+
+                bus_name = sc_target.get("monitored_bus_name") or sc_target.get("target_bus") or "PCC Bus"
+                pq_elem_label = sc_target.get("pq_measured_element") or sc_target.get("target_element") or event_type
+                default_lbl = f"Scenario Monitored ({bus_name} — {pq_elem_label})"
+
+                gen_entries = []
+                for g_nm, g_info in gen_dyn_map.items():
+                    gp = g_info.get("active_power_mw", [])
+                    p0 = float(gp[0]) if len(gp) > 0 else 0.0
+                    g_bus = g_info.get("bus_name") or bus_name
+                    g_lbl = f"Generator: {g_nm} @ {g_bus} ({p0:.1f} MW)"
+                    gen_entries.append({"key": g_nm, "label": g_lbl})
+
+                prev_keys = combo_dyn_gen_select.get_selected_keys()
+                combo_dyn_gen_select.populate_options(
+                    default_label=default_lbl,
+                    generator_entries=gen_entries,
+                    preserve_keys=prev_keys if prev_keys else ["__DEFAULT__"],
+                )
+                render_detailed_dyn_plots(sc_target, gen_dyn_map)
+
+            def on_dyn_generator_selection_changed():
+                sc_t = current_dyn_state.get("sc_target")
+                if sc_t is not None:
+                    render_detailed_dyn_plots(sc_t, current_dyn_state.get("gen_dyn_map") or {})
+
             combo_dyn_select.currentIndexChanged.connect(update_detailed_dyn_view)
+            combo_dyn_gen_select.selectionChanged.connect(on_dyn_generator_selection_changed)
             update_detailed_dyn_view(0)
 
             tabs.addTab(tab_dyn, "📈 Dynamic RMS Transients (Interactive Scenario Inspector)")
+
+            def update_active_tab_height(active_idx: int):
+                cw = tabs.widget(active_idx)
+                if cw is not None:
+                    cw.layout().activate()
+                    bar_h = tabs.tabBar().sizeHint().height() if tabs.tabBar() else 42
+                    target_h = max(cw.sizeHint().height(), cw.minimumSizeHint().height()) + bar_h + 12
+                    tabs.setFixedHeight(target_h)
+                tabs.updateGeometry()
+                self.main_content.updateGeometry()
+                self.main_content.adjustSize()
+
+            tabs.currentChanged.connect(update_active_tab_height)
+            update_active_tab_height(tabs.currentIndex())
 
             self.content_box.addWidget(tabs)
             self.is_data_loaded = True

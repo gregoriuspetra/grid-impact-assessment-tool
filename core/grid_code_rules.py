@@ -14,6 +14,24 @@ class GridCodeChecker:
         category = results.get("category", "")
         scenario_name = results.get("name", results.get("scenario", ""))
 
+        # 0. Check if PowerFactory calculation itself failed to execute or converge
+        if results.get("sim_success") is False or results.get("sim_error"):
+            err_msg = str(results.get("sim_error") or "PowerFactory calculation failed to execute or converge.")
+            return {
+                "overall_status": "SIMULATION ERROR",
+                "compliance_score_pct": 0.0,
+                "failure_reasons": [err_msg],
+                "failure_summary": err_msg,
+                "matrix": [
+                    {
+                        "code": "PF-ERR",
+                        "component": "PowerFactory Solver Execution",
+                        "kriteria": "Converged Calculation (err = 0)",
+                        "status": f"SIMULATION ERROR: {err_msg}",
+                    }
+                ],
+            }
+
         matrix = []
         failure_reasons = []
         is_compliant = True

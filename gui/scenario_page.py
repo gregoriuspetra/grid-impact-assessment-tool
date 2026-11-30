@@ -2,10 +2,211 @@
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
                              QFrame, QComboBox, QDoubleSpinBox, QMessageBox, QScrollArea, QProgressBar,
                              QApplication)
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Qt, QEvent, Signal
+from PySide6.QtGui import QFont, QStandardItemModel, QStandardItem
 
 from core.batch_runner import GridImpactBatchRunner
+
+
+class MultiSelectSubstationCombo(QComboBox):
+    """
+    Checkable Multi-Select QComboBox allowing users to select one or multiple
+    Load Substation Buses simultaneously for Load Rejection scenarios (DYN-03..DYN-06).
+    """
+    selectionChanged = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setEditable(True)
+        self.lineEdit().setReadOnly(True)
+        self.lineEdit().setCursor(Qt.PointingHandCursor)
+        self._model = QStandardItemModel(self)
+        self.setModel(self._model)
+        self._substation_records = []
+        self.view().viewport().installEventFilter(self)
+        self.lineEdit().installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if obj == self.lineEdit() and event.type() == QEvent.MouseButtonRelease:
+            self.showPopup()
+            return True
+        if obj == self.view().viewport() and event.type() == QEvent.MouseButtonRelease:
+            idx = self.view().indexAt(event.pos())
+            if idx.isValid():
+                item = self._model.itemFromIndex(idx)
+                if item and (item.flags() & Qt.ItemIsUserCheckable):
+                    new_state = Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked
+                    item.setCheckState(new_state)
+                    self._update_display_text()
+                    self.selectionChanged.emit()
+                    return True
+        return super().eventFilter(obj, event)
+
+    def clear(self):
+        self._model.clear()
+        self._substation_records = []
+        if self.lineEdit():
+            self.lineEdit().setText("")
+
+    def populate_substations(self, substations: list, default_bus_name: str = ""):
+        self.clear()
+        self._substation_records = list(substations or [])
+        default_clean = (default_bus_name or "").strip().lower()
+        any_checked = False
+
+        for rec in self._substation_records:
+            b_name = str(rec.get("bus_name", ""))
+            lbl = str(rec.get("label", b_name))
+            item = QStandardItem(lbl)
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
+            item.setData(b_name, Qt.UserRole)
+            item.setData(rec, Qt.UserRole + 1)
+
+            if default_clean and b_name.strip().lower() == default_clean and not any_checked:
+                item.setData(Qt.Checked, Qt.CheckStateRole)
+                any_checked = True
+            else:
+                item.setData(Qt.Unchecked, Qt.CheckStateRole)
+            self._model.appendRow(item)
+
+        if not any_checked and self._model.rowCount() > 0:
+            self._model.item(0).setData(Qt.Checked, Qt.CheckStateRole)
+
+        self._update_display_text()
+
+    def get_selected_records(self) -> list:
+        selected = []
+        for i in range(self._model.rowCount()):
+            it = self._model.item(i)
+            if it and it.checkState() == Qt.Checked:
+                rec = it.data(Qt.UserRole + 1)
+                if isinstance(rec, dict):
+                    selected.append(rec)
+                else:
+                    selected.append({"bus_name": str(it.data(Qt.UserRole) or it.text()), "total_mw": 0.0, "load_count": 1, "is_load_only": True})
+        if not selected and self._model.rowCount() > 0:
+            it0 = self._model.item(0)
+            rec0 = it0.data(Qt.UserRole + 1)
+            if isinstance(rec0, dict):
+                selected.append(rec0)
+            else:
+                selected.append({"bus_name": str(it0.data(Qt.UserRole) or it0.text()), "total_mw": 0.0, "load_count": 1, "is_load_only": True})
+        return selected
+
+    def get_selected_bus_names(self) -> list:
+        return [str(r.get("bus_name", "")) for r in self.get_selected_records() if r.get("bus_name")]
+
+    def get_mapping_string(self) -> str:
+        names = self.get_selected_bus_names()
+        return " | ".join(names) if names else ""
+
+    def currentText(self) -> str:
+        return self.get_mapping_string()
+
+    def _update_display_text(self):
+        recs = self.get_selected_records()
+        if not recs:
+            self.lineEdit().setText("No Load Substation Selected")
+            return
+        if len(recs) == 1:
+            r = recs[0]
+            lbl = r.get("label") or f"{r.get('bus_name')} ({float(r.get('total_mw', 0.0)):.1f} MW)"
+            self.lineEdit().setText(f"☑ {lbl}")
+        else:
+            names_str = ", ".join(str(r.get("bus_name", "")) for r in recs)
+            tot_mw = sum(float(r.get("total_mw", 0.0) or 0.0) for r in recs)
+            tot_loads = sum(int(r.get("load_count", 1) or 1) for r in recs)
+            self.lineEdit().setText(
+                f"☑ {names_str}  ({len(recs)} Substations | {tot_loads} Loads | Total: {tot_mw:.1f} MW)"
+            )
+
+
+class MultiSelectGeneratorCombo(QComboBox):
+    """
+    Checkable Multi-Select QComboBox allowing users to select one or multiple
+    SMR Generator Units (toggled on/off in With/Without SMR scenarios and selectable for DYN-01/02).
+    """
+    selectionChanged = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setEditable(True)
+        self.lineEdit().setReadOnly(True)
+        self.lineEdit().setCursor(Qt.PointingHandCursor)
+        self._model = QStandardItemModel(self)
+        self.setModel(self._model)
+        self.view().viewport().installEventFilter(self)
+        self.lineEdit().installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if obj == self.lineEdit() and event.type() == QEvent.MouseButtonRelease:
+            self.showPopup()
+            return True
+        if obj == self.view().viewport() and event.type() == QEvent.MouseButtonRelease:
+            idx = self.view().indexAt(event.pos())
+            if idx.isValid():
+                item = self._model.itemFromIndex(idx)
+                if item and (item.flags() & Qt.ItemIsUserCheckable):
+                    new_state = Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked
+                    item.setCheckState(new_state)
+                    self._update_display_text()
+                    self.selectionChanged.emit()
+                    return True
+        return super().eventFilter(obj, event)
+
+    def clear(self):
+        self._model.clear()
+        if self.lineEdit():
+            self.lineEdit().setText("")
+
+    def populate_generators(self, gen_names: list, default_checked_names: list = None):
+        self.clear()
+        gens = list(gen_names or [])
+        default_set = {str(n).strip().lower() for n in (default_checked_names or []) if n}
+        any_checked = False
+
+        for g_name in gens:
+            item = QStandardItem(g_name)
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
+            item.setData(g_name, Qt.UserRole)
+            if g_name.strip().lower() in default_set:
+                item.setData(Qt.Checked, Qt.CheckStateRole)
+                any_checked = True
+            else:
+                item.setData(Qt.Unchecked, Qt.CheckStateRole)
+            self._model.appendRow(item)
+
+        if not any_checked and self._model.rowCount() > 0:
+            self._model.item(0).setData(Qt.Checked, Qt.CheckStateRole)
+
+        self._update_display_text()
+
+    def get_selected_names(self) -> list:
+        selected = []
+        for i in range(self._model.rowCount()):
+            it = self._model.item(i)
+            if it and it.checkState() == Qt.Checked:
+                selected.append(str(it.data(Qt.UserRole) or it.text()))
+        if not selected and self._model.rowCount() > 0:
+            it0 = self._model.item(0)
+            selected.append(str(it0.data(Qt.UserRole) or it0.text()))
+        return selected
+
+    def get_mapping_string(self) -> str:
+        names = self.get_selected_names()
+        return " | ".join(names) if names else ""
+
+    def currentText(self) -> str:
+        return self.get_mapping_string()
+
+    def _update_display_text(self):
+        names = self.get_selected_names()
+        if not names:
+            self.lineEdit().setText("No SMR Generator Selected")
+        elif len(names) == 1:
+            self.lineEdit().setText(f"☑ {names[0]}")
+        else:
+            self.lineEdit().setText(f"☑ {', '.join(names)}  ({len(names)} SMR Units Selected)")
 
 class ScenarioPage(QScrollArea):
     def __init__(self, connector):
@@ -28,9 +229,9 @@ class ScenarioPage(QScrollArea):
         layout.setSpacing(20)
 
         header_box = QVBoxLayout()
-        self.header = QLabel("Step 2: Universal Grid Mapper & 22-Scenario Assessment")
+        self.header = QLabel("Step 2: Universal Grid Mapper & 26-Scenario Assessment")
         self.header.setFont(QFont("Segoe UI", 18, QFont.Bold))
-        self.desc = QLabel("Inspect 5-point auto-detection status (DETECTED / NOT DETECTED) or manually override via dropdowns.")
+        self.desc = QLabel("Inspect smart auto-detection status (DETECTED / NOT DETECTED) or manually configure generators, multi-bus load substations, N-2 line trips, and operation scenarios.")
         self.desc.setFont(QFont("Segoe UI", 10))
         header_box.addWidget(self.header)
         header_box.addWidget(self.desc)
@@ -45,24 +246,36 @@ class ScenarioPage(QScrollArea):
         self.title_mapper.setFont(QFont("Segoe UI", 11, QFont.Bold))
         map_layout.addWidget(self.title_mapper)
 
-        # 1. SMR Status & Dropdown
+        # 1. SMR Status & Multi-Select Dropdown
         box_smr = QHBoxLayout()
-        self.lbl_smr = QLabel("1. SMR Generator Unit ('SMR' / 'PLTN'):")
+        self.lbl_smr = QLabel("1. SMR Generator Unit(s) ('SMR' / 'PLTN' — Multi-Unit Selection):")
         self.lbl_smr_status = QLabel("🟢 DETECTED")
         self.lbl_smr_status.setFont(QFont("Segoe UI", 9, QFont.Bold))
         box_smr.addWidget(self.lbl_smr)
         box_smr.addStretch()
         box_smr.addWidget(self.lbl_smr_status)
 
-        self.combo_smr = QComboBox()
+        self.combo_smr = MultiSelectGeneratorCombo()
         self.combo_smr.setFont(QFont("Segoe UI", 10))
         self.combo_smr.setMinimumHeight(36)
+        self.combo_smr.selectionChanged.connect(self.on_smr_selection_changed)
         self.lbl_smr_msg = QLabel("Status message...")
         self.lbl_smr_msg.setFont(QFont("Segoe UI", 8))
+
+        self.lbl_smr_trip_mode = QLabel("1b. SMR Trip Contingency Mode (DYN-01 & DYN-02):")
+        self.combo_smr_trip_mode = QComboBox()
+        self.combo_smr_trip_mode.setFont(QFont("Segoe UI", 10))
+        self.combo_smr_trip_mode.setMinimumHeight(36)
+        self.combo_smr_trip_mode.addItems([
+            "Single SMR Unit N-1 (Trip First Selected SMR Unit)",
+            "Simultaneous Plant Trip (Trip All Selected SMR Units)"
+        ])
 
         map_layout.addLayout(box_smr)
         map_layout.addWidget(self.combo_smr)
         map_layout.addWidget(self.lbl_smr_msg)
+        map_layout.addWidget(self.lbl_smr_trip_mode)
+        map_layout.addWidget(self.combo_smr_trip_mode)
 
         # 2. PCC Substation Busbar Status & Dropdown (Short Circuit Location)
         box_pcc = QHBoxLayout()
@@ -102,18 +315,19 @@ class ScenarioPage(QScrollArea):
         map_layout.addWidget(self.combo_non_smr)
         map_layout.addWidget(self.lbl_non_smr_msg)
 
-        # 4. Load Status & Dropdown
+        # 4. Load Substation Status & Multi-Select Dropdown
         box_load = QHBoxLayout()
-        self.lbl_big_load = QLabel("4. Biggest Load Substation (Max MW Demand):")
+        self.lbl_big_load = QLabel("4. Tripped Load Substation Bus(es) (Multi-Bus Selection — Loads Only Tripped):")
         self.lbl_load_status = QLabel("🟢 DETECTED")
         self.lbl_load_status.setFont(QFont("Segoe UI", 9, QFont.Bold))
         box_load.addWidget(self.lbl_big_load)
         box_load.addStretch()
         box_load.addWidget(self.lbl_load_status)
 
-        self.combo_big_load = QComboBox()
+        self.combo_big_load = MultiSelectSubstationCombo()
         self.combo_big_load.setFont(QFont("Segoe UI", 10))
         self.combo_big_load.setMinimumHeight(36)
+        self.combo_big_load.selectionChanged.connect(self.on_load_substation_selection_changed)
         self.lbl_load_msg = QLabel("Status message...")
         self.lbl_load_msg.setFont(QFont("Segoe UI", 8))
 
@@ -123,7 +337,7 @@ class ScenarioPage(QScrollArea):
 
         # 5. Line Status & Dropdown
         box_line = QHBoxLayout()
-        self.lbl_crit_line = QLabel("5. Critical Transmission Line (SMR Interconnection):")
+        self.lbl_crit_line = QLabel("5. Tripped Transmission Line:")
         self.lbl_line_status = QLabel("🟢 DETECTED")
         self.lbl_line_status.setFont(QFont("Segoe UI", 9, QFont.Bold))
         box_line.addWidget(self.lbl_crit_line)
@@ -141,7 +355,7 @@ class ScenarioPage(QScrollArea):
         map_layout.addWidget(self.lbl_line_msg)
 
         # 5b. Second Critical Transmission Line Dropdown (for N-2 Line Trip)
-        self.lbl_crit_line_2 = QLabel("5b. Second Critical Transmission Line (Manual Selection for N-2 Line Trip):")
+        self.lbl_crit_line_2 = QLabel("5b. Second Tripped Transmission Line (Manual Selection for N-2 Line Trip):")
         self.combo_crit_line_2 = QComboBox()
         self.combo_crit_line_2.setFont(QFont("Segoe UI", 10))
         self.combo_crit_line_2.setMinimumHeight(36)
@@ -218,7 +432,7 @@ class ScenarioPage(QScrollArea):
         run_layout = QVBoxLayout(self.card_run)
         run_layout.setSpacing(12)
 
-        self.btn_run_22 = QPushButton("🚀 Execute All 26 Impact Assessment Scenarios")
+        self.btn_run_22 = QPushButton("Execute All 26 Impact Assessment Scenarios")
         self.btn_run_22.setFont(QFont("Segoe UI", 11, QFont.Bold))
         self.btn_run_22.setMinimumHeight(46)
         self.btn_run_22.clicked.connect(self.run_22_scenarios)
@@ -260,6 +474,7 @@ class ScenarioPage(QScrollArea):
         gens = grid.get("generators", [])
         buses = grid.get("buses", [])
         loads = grid.get("loads_list", [])
+        load_substations = grid.get("load_substations", [])
         lines = grid.get("lines", [])
         scenarios = grid.get("scenarios", [])
 
@@ -277,15 +492,15 @@ class ScenarioPage(QScrollArea):
         self.combo_peak_scen.clear()
         self.combo_low_scen.clear()
 
+        smr_defaults = auto_targets.get("smr_gens") or ([auto_targets["smr_gen"]] if auto_targets.get("smr_gen") else [])
         if gens:
-            self.combo_smr.addItems(gens)
+            self.combo_smr.populate_generators(gens, smr_defaults)
             self.combo_non_smr.addItems(gens)
-            if auto_targets["smr_gen"] in gens:
-                self.combo_smr.setCurrentText(auto_targets["smr_gen"])
             if auto_targets["largest_non_smr_gen"] in gens:
                 self.combo_non_smr.setCurrentText(auto_targets["largest_non_smr_gen"])
         else:
-            self.combo_smr.addItem(auto_targets["smr_gen"])
+            fallback_smr = smr_defaults if smr_defaults else [auto_targets["smr_gen"]]
+            self.combo_smr.populate_generators(fallback_smr, fallback_smr)
             self.combo_non_smr.addItem(auto_targets["largest_non_smr_gen"])
 
         if buses:
@@ -295,12 +510,20 @@ class ScenarioPage(QScrollArea):
         else:
             self.combo_pcc_bus.addItem(auto_targets.get("pcc_bus", "Air Anyir"))
 
-        if loads:
-            self.combo_big_load.addItems(loads)
-            if auto_targets["biggest_load"] in loads:
-                self.combo_big_load.setCurrentText(auto_targets["biggest_load"])
+        if load_substations:
+            self.combo_big_load.populate_substations(load_substations, auto_targets.get("biggest_load", ""))
+        elif loads:
+            fallback_subs = [
+                {"bus_name": ld_nm, "total_mw": 0.0, "load_count": 1, "is_load_only": True, "label": ld_nm}
+                for ld_nm in loads
+            ]
+            self.combo_big_load.populate_substations(fallback_subs, auto_targets.get("biggest_load", ""))
         else:
-            self.combo_big_load.addItem(auto_targets["biggest_load"])
+            def_ld = auto_targets.get("biggest_load", "Biggest Load")
+            self.combo_big_load.populate_substations(
+                [{"bus_name": def_ld, "total_mw": 0.0, "load_count": 1, "is_load_only": True, "label": def_ld}],
+                def_ld
+            )
 
         if lines:
             self.combo_crit_line.addItems(lines)
@@ -349,6 +572,34 @@ class ScenarioPage(QScrollArea):
 
         self.elements_loaded = True
 
+    def on_smr_selection_changed(self):
+        """Updates the SMR status badge when user checks/unchecks SMR generators."""
+        names = self.combo_smr.get_selected_names()
+        if not names:
+            return
+        if len(names) == 1:
+            msg = f"Selected SMR Unit: '{names[0]}' (Toggled in With/Without SMR scenarios)"
+        else:
+            msg = f"Selected {len(names)} SMR Units: [{', '.join(names)}] (All toggled together in With/Without SMR)"
+        self.update_badge(self.lbl_smr_status, self.lbl_smr_msg, True, msg)
+
+    def on_load_substation_selection_changed(self):
+        """Updates the Load Substation status message when user checks/unchecks substations."""
+        recs = self.combo_big_load.get_selected_records()
+        if not recs:
+            return
+        names_str = ", ".join(str(r.get("bus_name", "")) for r in recs)
+        tot_mw = sum(float(r.get("total_mw", 0.0) or 0.0) for r in recs)
+        tot_loads = sum(int(r.get("load_count", 1) or 1) for r in recs)
+        all_pure = all(bool(r.get("is_load_only", True)) for r in recs)
+        tag = "Load-Only Substations" if all_pure else "Substations (Only Loads Tripped, Generators Preserved)"
+        self.update_badge(
+            self.lbl_load_status,
+            self.lbl_load_msg,
+            True,
+            f"Selected {len(recs)} {tag}: [{names_str}] — Total Tripped Demand: {tot_mw:.1f} MW ({tot_loads} Load{'s' if tot_loads > 1 else ''})"
+        )
+
     def on_scenario_dropdown_changed(self, _text: str = ""):
         """Updates connector scenario bindings and status badge when user manually selects a scenario."""
         peak_sel = self.combo_peak_scen.currentText()
@@ -392,11 +643,20 @@ class ScenarioPage(QScrollArea):
         low_scen_sel = self.combo_low_scen.currentText()
         self.connector.set_selected_scenarios(peak_scen_sel, low_scen_sel)
 
+        selected_smrs = self.combo_smr.get_selected_names()
+        if self.combo_smr_trip_mode.currentIndex() == 1:
+            smr_trip_target = self.combo_smr.get_mapping_string()
+        else:
+            smr_trip_target = selected_smrs[0] if selected_smrs else self.combo_smr.get_mapping_string()
+
         mapping = {
-            "smr_gen": self.combo_smr.currentText(),
+            "smr_gen": self.combo_smr.get_mapping_string(),
+            "smr_gens": selected_smrs,
+            "smr_trip_target": smr_trip_target,
             "pcc_bus": self.combo_pcc_bus.currentText(),
             "largest_non_smr_gen": self.combo_non_smr.currentText(),
-            "biggest_load": self.combo_big_load.currentText(),
+            "biggest_load": self.combo_big_load.get_mapping_string(),
+            "biggest_load_buses": self.combo_big_load.get_selected_bus_names(),
             "critical_line": self.combo_crit_line.currentText(),
             "critical_line_2": self.combo_crit_line_2.currentText(),
             "peak_scenario": peak_scen_sel,
@@ -423,17 +683,52 @@ class ScenarioPage(QScrollArea):
         if hasattr(main_win, "dashboard_page"):
             main_win.dashboard_page.set_batch_results(results)
 
-        QMessageBox.information(
-            self, 
-            "Batch Assessment Complete", 
-            f"✅ All {results['total_count']} Assessment Scenarios Executed Successfully!\n\n"
-            f"• Project: {results['project_name']}\n"
-            f"• Fault PCC Bus: {mapping['pcc_bus']}\n"
-            f"• Dynamic RMS Stop Time: {sim_stop_time_sec:.1f} s\n"
-            f"• Total Scenarios: {results['total_count']}\n"
-            f"• ESDM Compliant: {results['passed_count']} / {results['total_count']}\n\n"
-            f"Navigate to 'Step 3: Visual Dashboard' to inspect the Master Compliance Matrix & Comparative Charts!"
-        )
+        total_cnt = int(results.get("total_count", 26) or 26)
+        sim_err_cnt = int(results.get("sim_error_count", 0) or 0)
+        sim_ok_cnt = int(results.get("sim_success_count", total_cnt - sim_err_cnt))
+
+        if sim_err_cnt > 0:
+            err_samples = []
+            seen_errs = set()
+            for sc in results.get("scenarios", []):
+                if sc.get("sim_success") is False or sc.get("status") == "SIMULATION ERROR":
+                    e_msg = (sc.get("sim_error") or sc.get("failure_reason") or "Simulation failed.").strip()
+                    if e_msg not in seen_errs:
+                        seen_errs.add(e_msg)
+                        err_samples.append(f"• [{sc.get('code')}] {e_msg}")
+                    if len(err_samples) >= 3:
+                        break
+            err_block = "\n".join(err_samples) if err_samples else "• PowerFactory calculation did not converge."
+            self.lbl_status_log.setText(
+                f"Status: ⚠️ Finished with {sim_err_cnt} PowerFactory Simulation Error(s) ({sim_ok_cnt}/{total_cnt} Succeeded)."
+            )
+            QMessageBox.warning(
+                self,
+                "PowerFactory Simulation Errors Detected",
+                f"⚠️ {sim_err_cnt} of {total_cnt} scenarios FAILED to execute in DIgSILENT PowerFactory!\n\n"
+                f"• Project: {results['project_name']}\n"
+                f"• PowerFactory Execution Succeeded: {sim_ok_cnt} / {total_cnt}\n"
+                f"• PowerFactory Solver / Model Errors: {sim_err_cnt} / {total_cnt}\n"
+                f"• ESDM Grid Code Compliant: {results['passed_count']} / {total_cnt}\n\n"
+                f"PowerFactory Error Diagnostic(s):\n"
+                f"{err_block}\n\n"
+                f"Navigate to 'Step 3: Visual Dashboard' to inspect which scenarios failed and why."
+            )
+        else:
+            self.lbl_status_log.setText(
+                f"Status: ✅ All {total_cnt} scenarios executed in PowerFactory ({results['passed_count']}/{total_cnt} Compliant)."
+            )
+            QMessageBox.information(
+                self,
+                "Batch Assessment Complete",
+                f"✅ All {total_cnt} Assessment Scenarios Executed Successfully in PowerFactory!\n\n"
+                f"• Project: {results['project_name']}\n"
+                f"• PowerFactory Execution: {sim_ok_cnt} / {total_cnt} Succeeded\n"
+                f"• Fault PCC Bus: {mapping['pcc_bus']}\n"
+                f"• Dynamic RMS Stop Time: {sim_stop_time_sec:.1f} s\n"
+                f"• ESDM Compliant: {results['passed_count']} / {total_cnt}\n\n"
+                f"Navigate to 'Step 3: Visual Dashboard' to inspect the Master Compliance Matrix & Comparative Charts!"
+            )
 
     def set_theme(self, is_dark: bool):
         self.is_dark = is_dark
@@ -443,13 +738,13 @@ class ScenarioPage(QScrollArea):
         cards = [self.card_mapper, self.card_load, self.card_run]
         titles = [self.title_mapper, self.title_load]
         sublabels = [
-            self.lbl_smr, self.lbl_pcc, self.lbl_non_smr, self.lbl_big_load,
+            self.lbl_smr, self.lbl_smr_trip_mode, self.lbl_pcc, self.lbl_non_smr, self.lbl_big_load,
             self.lbl_crit_line, self.lbl_crit_line_2, self.lbl_scen_title,
             self.lbl_peak_scen, self.lbl_low_scen,
             self.lbl_low_ratio, self.lbl_sim_stop_time
         ]
         combos = [
-            self.combo_smr, self.combo_pcc_bus, self.combo_non_smr, self.combo_big_load,
+            self.combo_smr, self.combo_smr_trip_mode, self.combo_pcc_bus, self.combo_non_smr, self.combo_big_load,
             self.combo_crit_line, self.combo_crit_line_2, self.combo_peak_scen, self.combo_low_scen
         ]
 

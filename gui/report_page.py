@@ -27,7 +27,7 @@ class ReportPage(QScrollArea):
         header_box = QVBoxLayout()
         self.header = QLabel("Step 4: Grid Impact Executive PDF Exporter")
         self.header.setFont(QFont("Segoe UI", 18, QFont.Bold))
-        self.desc = QLabel("Export statutory 22-Scenario Grid Impact Study PDF Report for ESDM & PT. PLN Persero review.")
+        self.desc = QLabel("Export statutory 26-Scenario Grid Impact Study PDF Report for ESDM & PT. PLN Persero review.")
         self.desc.setFont(QFont("Segoe UI", 10))
         header_box.addWidget(self.header)
         header_box.addWidget(self.desc)
@@ -44,8 +44,8 @@ class ReportPage(QScrollArea):
         self.lbl_pdf_info = QLabel(
             "The exported PDF report includes:\n"
             "• Executive Summary Compliance Overview under ESDM No. 20/2020.\n"
-            "• Master 22-Scenario Compliance Matrix & Failure Rationales Table.\n"
-            "• Embedded Visual Charts & Engineering Descriptions for Load Flow, Short Circuit, and Dynamic Stability identical to the Visual Dashboard."
+            "• Master 26-Scenario Compliance Matrix & Failure Rationales Table (Load Flow, Short Circuit, Dynamic N-1 & N-2).\n"
+            "• Embedded Visual Charts & Engineering Descriptions for Load Flow, Short Circuit, and Dynamic Stability."
         )
         self.lbl_pdf_info.setFont(QFont("Segoe UI", 10))
 
@@ -66,7 +66,7 @@ class ReportPage(QScrollArea):
         save_path, _ = QFileDialog.getSaveFileName(
             self,
             "Save Grid Impact PDF Report",
-            "Grid_Impact_Assessment_Report_22Scenarios.pdf",
+            "Grid_Impact_Assessment_Report_26Scenarios.pdf",
             "PDF Files (*.pdf)"
         )
         if not save_path:
@@ -91,7 +91,7 @@ class ReportPage(QScrollArea):
             QMessageBox.information(
                 self, 
                 "PDF Exported Successfully", 
-                f"✅ Official 22-Scenario Grid Impact Report saved to:\n\n{pdf_path}"
+                f"✅ Official 26-Scenario Grid Impact Report saved to:\n\n{pdf_path}"
             )
         except Exception as e:
             QMessageBox.critical(self, "Export Failed", f"❌ Failed to generate PDF report:\n{e}")

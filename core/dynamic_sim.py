@@ -14,9 +14,78 @@ import datetime
 import numpy as np
 from typing import Dict, Any, Optional, List, Tuple
 
-from core.steady_state import safe_get_attr, is_low_load_scenario
+from core.steady_state import (
+    safe_get_attr,
+    is_low_load_scenario,
+    parse_smr_names,
+    is_smr_generator_name,
+    clear_pf_output,
+    extract_pf_output_errors,
+)
 
 logger = logging.getLogger("DynamicSimEngine")
+
+
+def find_transient_nadir(
+    t_arr,
+    f_arr,
+    event_type: str = "",
+    fault_clearing_time_ms: float = 120.0,
+    t_window_end: float = 15.0,
+    k: int = 3
+) -> Tuple[int, float, float]:
+    """
+    Finds the first real post-disturbance transient turning point (nadir/peak):
+      - Starts at t >= 1.00 s for Gen/SMR/Load trips, or t >= 1.00 + clearing_time (e.g. 1.12 s) for Line faults.
+      - Requires k-sample persistence (~30 ms) and meaningful deviation from pre-event f0
+        so 1-step switching spikes and pre-fault ripples are ignored.
+      - Falls back to the post-event transient window min/max if frequency collapses monotonically.
+    Returns (global_idx, t_nadir, f_nadir).
+    """
+    t = np.asarray(t_arr, dtype=float)
+    f = np.asarray(f_arr, dtype=float)
+    if len(t) == 0 or len(f) == 0:
+        return 0, 0.0, 50.0
+
+    evt_low = str(event_type or "").lower()
+    is_rise = "load" in evt_low
+    is_line = "line" in evt_low
+    t_start = 1.0 + (float(fault_clearing_time_ms) / 1000.0 if is_line else 0.0)
+
+    # Pre-event reference frequency
+    pre_mask = t < 1.0
+    f0 = float(np.median(f[pre_mask])) if np.any(pre_mask) else float(f[0])
+
+    # Slice post-event transient window [t_start, min(t[-1], t_window_end)]
+    t_end = min(float(t[-1]), max(t_start + 0.5, float(t_window_end)))
+    win_idx = np.where((t >= t_start) & (t <= t_end))[0]
+    if len(win_idx) == 0:
+        win_idx = np.where(t >= 1.0)[0]
+    if len(win_idx) == 0:
+        win_idx = np.arange(len(t))
+
+    f_win = f[win_idx]
+    max_dev = float(np.max(f_win) - f0) if is_rise else float(f0 - np.min(f_win))
+    min_req_dev = max(0.01, 0.25 * max_dev)
+
+    # Search for first local extremum with k-sample persistence
+    if len(win_idx) > 2 * k:
+        for pos in range(k, len(win_idx) - k):
+            val = f_win[pos]
+            neighborhood = f_win[pos - k : pos + k + 1]
+            if is_rise:
+                if val >= np.max(neighborhood) and (val - f0) >= min_req_dev:
+                    g_idx = int(win_idx[pos])
+                    return g_idx, float(t[g_idx]), float(f[g_idx])
+            else:
+                if val <= np.min(neighborhood) and (f0 - val) >= min_req_dev:
+                    g_idx = int(win_idx[pos])
+                    return g_idx, float(t[g_idx]), float(f[g_idx])
+
+    # Fallback: monotonic collapse or short array -> worst point in post-event transient window
+    best_pos = int(np.argmax(f_win)) if is_rise else int(np.argmin(f_win))
+    g_idx = int(win_idx[best_pos])
+    return g_idx, float(t[g_idx]), float(f[g_idx])
 
 
 class DynamicSimEngine:
@@ -61,8 +130,6 @@ class DynamicSimEngine:
             if target_obj:
                 try:
                     if active_scen:
-                        if active_scen == target_obj:
-                            return True
                         try:
                             active_scen.Deactivate()
                         except Exception:
@@ -97,7 +164,7 @@ class DynamicSimEngine:
                                 or s_name.lower() in target_name.lower()
                             ):
                                 try:
-                                    if active_scen and active_scen != s:
+                                    if active_scen:
                                         active_scen.Deactivate()
                                     if s.Activate() == 0:
                                         return True
@@ -128,24 +195,55 @@ class DynamicSimEngine:
         app = self.connector.app
         try:
             # 1. Toggle SMR status for With SMR vs Without SMR comparison
-            gens = app.GetCalcRelevantObjects("*.ElmSym") or []
+            gens = list(app.GetCalcRelevantObjects("*.ElmSym") or [])
+            proj_cur = app.GetActiveProject()
+            if proj_cur:
+                seen_g_fn = {g.GetFullName() for g in gens if hasattr(g, "GetFullName")}
+                for g_ex in (proj_cur.GetContents("*.ElmSym", 1) or []):
+                    fn = g_ex.GetFullName()
+                    if "IntTemplate" not in fn and fn not in seen_g_fn:
+                        seen_g_fn.add(fn)
+                        gens.append(g_ex)
+            toggled_smr_gens = []
             for g in gens:
                 name = safe_get_attr(g, "loc_name", "")
-                is_smr = False
-                if smr_name and (
-                    name.lower() == smr_name.lower()
-                    or smr_name.lower() in name.lower()
-                    or name.lower() in smr_name.lower()
-                ):
-                    is_smr = True
-                elif "smr" in name.lower() or "thorcon" in name.lower() or "pltn" in name.lower():
-                    is_smr = True
-
-                if is_smr:
+                if is_smr_generator_name(name, smr_name):
+                    toggled_smr_gens.append(g)
                     try:
                         g.SetAttribute("outserv", 0 if with_smr else 1)
                     except Exception as ex:
                         logger.debug(f"Failed setting outserv for {name}: {ex}")
+
+            if toggled_smr_gens:
+                smr_lv_terms = set()
+                for sg in toggled_smr_gens:
+                    try:
+                        d_val = safe_get_attr(sg, "desc", [])
+                        if any("GIAT_SMR_TEMPLATE" in str(x) for x in (d_val if isinstance(d_val, (list, tuple)) else [d_val])):
+                            b1 = safe_get_attr(sg, "bus1", None)
+                            lv_t = safe_get_attr(b1, "cterm", b1) if b1 else None
+                            if lv_t:
+                                smr_lv_terms.add(lv_t)
+                    except Exception:
+                        pass
+                if smr_lv_terms:
+                    for tr in (app.GetCalcRelevantObjects("*.ElmTr2") or []):
+                        try:
+                            d_tr = safe_get_attr(tr, "desc", [])
+                            if any("GIAT_SMR_TEMPLATE" in str(x) for x in (d_tr if isinstance(d_tr, (list, tuple)) else [d_tr])):
+                                blv = safe_get_attr(tr, "buslv", None)
+                                ct_lv = safe_get_attr(blv, "cterm", blv) if blv else None
+                                if ct_lv in smr_lv_terms:
+                                    tr.SetAttribute("outserv", 0 if with_smr else 1)
+                        except Exception:
+                            pass
+                for comp in (app.GetCalcRelevantObjects("*.ElmComp") or []):
+                    try:
+                        pelm = safe_get_attr(comp, "pelm", []) or []
+                        if any(p in toggled_smr_gens for p in pelm):
+                            comp.SetAttribute("outserv", 0 if with_smr else 1)
+                    except Exception:
+                        pass
 
             # 2. When a native Operation Scenario is active, do NOT override its internal dispatch or load levels
             if has_native_scenario:
@@ -524,6 +622,112 @@ class DynamicSimEngine:
                 buses.append(b_single)
         return buses
 
+    def _resolve_substation_loads_and_buses(
+        self,
+        app,
+        target_element_name: Optional[str]
+    ) -> Tuple[List[Any], List[Any], Dict[str, List[Any]]]:
+        """
+        Resolves one or multiple user-selected Load Substation Bus names (e.g. 'Bus 20 | Bus 08')
+        into:
+          - all_loads_to_trip: list of all ElmLod objects belonging to those substations
+          - monitored_buses: list of Substation HV ElmTerm objects (in selection order)
+          - bus_loads_map: dict mapping bus_name -> list of ElmLod objects at that substation
+        Never includes generators (ElmSym) or transmission lines (ElmLne).
+        """
+        tokens = []
+        if target_element_name:
+            tokens = [t.strip() for t in str(target_element_name).split("|") if t.strip()]
+
+        all_loads = app.GetCalcRelevantObjects("*.ElmLod") or []
+        all_buses = app.GetCalcRelevantObjects("*.ElmTerm") or []
+        if not all_loads:
+            return [], [], {}
+
+        bus_by_name = {}
+        for b in all_buses:
+            nm = safe_get_attr(b, "loc_name", "").strip()
+            if nm:
+                bus_by_name[nm.lower()] = b
+
+        # Group every in-service ElmLod by its HV Substation Bus (and direct local bus)
+        loads_by_hv_bus: Dict[str, List[Any]] = {}
+        bus_obj_by_hv_name: Dict[str, Any] = {}
+        for ld in all_loads:
+            if int(safe_get_attr(ld, "outserv", 0) or 0) == 1:
+                continue
+            hv_bus = self._get_connected_bus(ld)
+            if hv_bus:
+                hv_nm = safe_get_attr(hv_bus, "loc_name", "").strip()
+                if hv_nm:
+                    loads_by_hv_bus.setdefault(hv_nm.lower(), []).append(ld)
+                    bus_obj_by_hv_name[hv_nm.lower()] = hv_bus
+            # Also index by direct local terminal bus if different from hv_bus
+            if hasattr(ld, "bus1") and ld.bus1:
+                ct = getattr(ld.bus1, "cterm", ld.bus1)
+                loc_nm = safe_get_attr(ct, "loc_name", "").strip()
+                if loc_nm and loc_nm.lower() not in loads_by_hv_bus:
+                    loads_by_hv_bus.setdefault(loc_nm.lower(), []).append(ld)
+                    bus_obj_by_hv_name[loc_nm.lower()] = ct
+
+        matched_loads = []
+        seen_load_names = set()
+        monitored_buses = []
+        seen_bus_names = set()
+        bus_loads_map: Dict[str, List[Any]] = {}
+
+        for tok in tokens:
+            t_low = tok.lower()
+            # 1. Exact or substring match on Substation Bus name
+            matched_bus_key = None
+            if t_low in loads_by_hv_bus:
+                matched_bus_key = t_low
+            else:
+                for b_key in loads_by_hv_bus.keys():
+                    if t_low == b_key or t_low in b_key or b_key in t_low:
+                        matched_bus_key = b_key
+                        break
+
+            if matched_bus_key is not None:
+                b_obj = bus_obj_by_hv_name.get(matched_bus_key) or bus_by_name.get(matched_bus_key)
+                b_actual_name = safe_get_attr(b_obj, "loc_name", tok) if b_obj else tok
+                if b_obj and b_actual_name not in seen_bus_names:
+                    seen_bus_names.add(b_actual_name)
+                    monitored_buses.append(b_obj)
+                for ld_obj in loads_by_hv_bus.get(matched_bus_key, []):
+                    ld_nm = safe_get_attr(ld_obj, "loc_name", "")
+                    if ld_nm and ld_nm not in seen_load_names:
+                        seen_load_names.add(ld_nm)
+                        matched_loads.append(ld_obj)
+                    bus_loads_map.setdefault(b_actual_name, []).append(ld_obj)
+                continue
+
+            # 2. Fallback: Direct match on an individual ElmLod name (legacy compatibility)
+            ld_direct = self._find_element(app, "ElmLod", tok)
+            if ld_direct:
+                ld_nm = safe_get_attr(ld_direct, "loc_name", "")
+                if ld_nm and ld_nm not in seen_load_names:
+                    seen_load_names.add(ld_nm)
+                    matched_loads.append(ld_direct)
+                b_obj = self._get_connected_bus(ld_direct)
+                b_actual_name = safe_get_attr(b_obj, "loc_name", tok) if b_obj else tok
+                if b_obj and b_actual_name not in seen_bus_names:
+                    seen_bus_names.add(b_actual_name)
+                    monitored_buses.append(b_obj)
+                bus_loads_map.setdefault(b_actual_name, []).append(ld_direct)
+
+        # Fallback if no tokens matched
+        if not matched_loads and all_loads:
+            ld0 = all_loads[0]
+            matched_loads.append(ld0)
+            b0 = self._get_connected_bus(ld0)
+            if b0:
+                b0_nm = safe_get_attr(b0, "loc_name", "Load Bus")
+                monitored_buses.append(b0)
+                bus_loads_map[b0_nm] = [ld0]
+
+        return matched_loads, monitored_buses, bus_loads_map
+
     def _create_contingency_events(
         self,
         app,
@@ -534,10 +738,12 @@ class DynamicSimEngine:
         target_element_2_name: Optional[str] = None
     ) -> Tuple[Optional[Any], str]:
         """
-        Creates native PowerFactory Event objects inside IntEvt for N-1 and N-2 contingency trips.
-        Returns (target_element_obj, description). Also stores self._last_target_elem_2 for N-2 trips.
+        Creates native PowerFactory Event objects inside IntEvt for N-1, N-2, and Multi-Substation Load trips.
+        Returns (target_element_obj, description).
         """
         self._last_target_elem_2 = None
+        self._last_monitored_load_buses = []
+        self._last_substation_loads_map = {}
         if not evt_folder:
             return None, "No IntEvt Folder"
 
@@ -547,41 +753,65 @@ class DynamicSimEngine:
         t_clear = fault_clearing_time_ms / 1000.0
         t_end = t_fault + t_clear
 
-        # 1. GENERATOR / SMR TRIP
+        # 1. GENERATOR / SMR TRIP (Supports Single Unit N-1 or '|'-delimited Multi-SMR Plant Trip)
         if "smr" in evt_lower or "gen" in evt_lower:
-            gen_obj = self._find_element(app, "ElmSym", target_element_name)
-            if not gen_obj:
+            tokens = parse_smr_names(target_element_name) if (target_element_name and "|" in target_element_name) else [target_element_name]
+            gens_to_trip = []
+            seen_g = set()
+            for tok in tokens:
+                g_obj = self._find_element(app, "ElmSym", tok)
+                if g_obj:
+                    gn = safe_get_attr(g_obj, "loc_name", "")
+                    if gn not in seen_g:
+                        seen_g.add(gn)
+                        gens_to_trip.append(g_obj)
+            if not gens_to_trip:
                 return None, f"Target generator '{target_element_name}' not found"
 
-            gen_name = safe_get_attr(gen_obj, "loc_name", "Generator")
-            try:
-                evt_sw = evt_folder.CreateObject("EvtSwitch", f"Trip {gen_name}")
-                if evt_sw:
-                    evt_sw.SetAttribute("time", t_fault)
-                    self._bind_switch_event_target(evt_sw, gen_obj)
-            except Exception as ex:
-                logger.debug(f"EvtSwitch generator note: {ex}")
+            tripped_gen_names = []
+            for gen_obj in gens_to_trip:
+                gen_name = safe_get_attr(gen_obj, "loc_name", "Generator")
+                tripped_gen_names.append(gen_name)
+                try:
+                    evt_sw = evt_folder.CreateObject("EvtSwitch", f"Trip {gen_name}")
+                    if evt_sw:
+                        evt_sw.SetAttribute("time", t_fault)
+                        self._bind_switch_event_target(evt_sw, gen_obj)
+                except Exception as ex:
+                    logger.debug(f"EvtSwitch generator note ({gen_name}): {ex}")
 
-            logger.info(f"Created PowerFactory Trip Switch Event for generator '{gen_name}' at t = {t_fault}s")
-            return gen_obj, f"Trip Generator '{gen_name}' at t = {t_fault}s"
+            joined_gens = ", ".join(tripped_gen_names)
+            logger.info(f"Created PowerFactory Trip Switch Event(s) for generator(s) '{joined_gens}' at t = {t_fault}s")
+            return gens_to_trip[0], f"Trip Generator(s) '{joined_gens}' at t = {t_fault}s"
 
-        # 2. LOAD TRIP
+        # 2. LOAD SUBSTATION TRIP (Single or Multi-Bus Load Rejection — Trips All ElmLod at Selected Substations)
         elif "load" in evt_lower:
-            load_obj = self._find_element(app, "ElmLod", target_element_name)
-            if not load_obj:
-                return None, f"Target load '{target_element_name}' not found"
+            loads_to_trip, monitored_buses, bus_loads_map = self._resolve_substation_loads_and_buses(app, target_element_name)
+            if not loads_to_trip:
+                return None, f"Target load substation '{target_element_name}' not found"
 
-            load_name = safe_get_attr(load_obj, "loc_name", "Load")
-            try:
-                evt_sw = evt_folder.CreateObject("EvtSwitch", f"Trip {load_name}")
-                if evt_sw:
-                    evt_sw.SetAttribute("time", t_fault)
-                    self._bind_switch_event_target(evt_sw, load_obj)
-            except Exception as ex:
-                logger.debug(f"EvtSwitch load note: {ex}")
+            self._last_monitored_load_buses = monitored_buses
+            self._last_substation_loads_map = bus_loads_map
 
-            logger.info(f"Created PowerFactory Trip Switch Event for load '{load_name}' at t = {t_fault}s")
-            return load_obj, f"Trip Load '{load_name}' at t = {t_fault}s"
+            tripped_load_names = []
+            for ld_obj in loads_to_trip:
+                load_name = safe_get_attr(ld_obj, "loc_name", "Load")
+                tripped_load_names.append(load_name)
+                try:
+                    evt_sw = evt_folder.CreateObject("EvtSwitch", f"Trip {load_name}")
+                    if evt_sw:
+                        evt_sw.SetAttribute("time", t_fault)
+                        self._bind_switch_event_target(evt_sw, ld_obj)
+                except Exception as ex:
+                    logger.debug(f"EvtSwitch load note ({load_name}): {ex}")
+
+            bus_names_str = ", ".join(safe_get_attr(b, "loc_name", "") for b in monitored_buses if b)
+            loads_str = ", ".join(tripped_load_names)
+            logger.info(
+                f"Created PowerFactory Substation Load Trip Events at t = {t_fault}s for "
+                f"{len(loads_to_trip)} load(s) [{loads_str}] across substation bus(es) [{bus_names_str}]"
+            )
+            return loads_to_trip[0], f"Trip Substation Load(s) [{loads_str}] at Bus(es) [{bus_names_str}] at t = {t_fault}s"
 
         # 3. TRANSMISSION LINE TRIP (N-1 or N-2 Fault + Clearance + Disconnection)
         else:
@@ -839,7 +1069,11 @@ class DynamicSimEngine:
             else:
                 p_var, q_var, side_attr = self._get_bus_side_pq_vars(elem, monitored_bus)
                 if "ElmSym" in c_name:
-                    var_list = ["m:fehz", "s:xspeed", "s:fe", "m:fe", p_var, q_var, f"m:Ul:{side_attr}", f"m:u:{side_attr}"]
+                    var_list = [
+                        "m:fehz", "s:xspeed", "s:fe", "m:fe",
+                        p_var, q_var, "m:P:bus1", "m:Q:bus1", "s:P1", "s:Q1",
+                        f"m:Ul:{side_attr}", f"m:u:{side_attr}", "m:Ul:bus1", "m:u:bus1", "m:u1"
+                    ]
                 elif "ElmLod" in c_name:
                     var_list = [p_var, q_var, f"m:Ul:{side_attr}", f"m:u:{side_attr}"]
                 elif "ElmLne" in c_name:
@@ -866,7 +1100,8 @@ class DynamicSimEngine:
         target_elem_name: Optional[str] = None,
         nominal_freq_hz: float = 50.0,
         nominal_voltage_kv: float = 150.0,
-        bus_connected_names: Optional[List[str]] = None
+        bus_connected_names: Optional[List[str]] = None,
+        prefer_gen_channels: bool = False
     ) -> Optional[Dict[str, Any]]:
         """Parses exported PowerFactory CSV results file into standardized numpy-compatible arrays."""
         if not os.path.exists(csv_filepath) or os.path.getsize(csv_filepath) < 50:
@@ -1006,34 +1241,47 @@ class DynamicSimEngine:
                         return c
                 return -1
 
-            # 1. Frequency column selection: prefer direct Hz (m:fehz) on target_bus / target_gen, then p.u. (m:fe / s:xspeed)
-            freq_hz_col = match_elem_col(freq_hz_candidates, target_bus_name)
-            if freq_hz_col == -1:
+            # 1. Frequency column selection:
+            if prefer_gen_channels and target_gen_name:
                 freq_hz_col = match_elem_col(freq_hz_candidates, target_gen_name)
+                if freq_hz_col == -1:
+                    freq_hz_col = match_elem_col(freq_hz_candidates, target_bus_name)
+                speed_pu_col = match_elem_col(speed_pu_candidates, target_gen_name)
+                if speed_pu_col == -1:
+                    speed_pu_col = match_elem_col(speed_pu_candidates, target_bus_name)
+            else:
+                freq_hz_col = match_elem_col(freq_hz_candidates, target_bus_name)
+                if freq_hz_col == -1:
+                    freq_hz_col = match_elem_col(freq_hz_candidates, target_gen_name)
+                speed_pu_col = match_elem_col(speed_pu_candidates, target_bus_name)
+                if speed_pu_col == -1:
+                    speed_pu_col = match_elem_col(speed_pu_candidates, target_gen_name)
+
             if freq_hz_col == -1 and freq_hz_candidates:
                 freq_hz_col = freq_hz_candidates[0]
-
-            speed_pu_col = match_elem_col(speed_pu_candidates, target_bus_name)
-            if speed_pu_col == -1:
-                speed_pu_col = match_elem_col(speed_pu_candidates, target_gen_name)
             if speed_pu_col == -1 and speed_pu_candidates:
                 speed_pu_col = speed_pu_candidates[0]
 
             speed_col = freq_hz_col if freq_hz_col != -1 else speed_pu_col
 
-            # 2. Voltage column selection: find both direct kV (m:Ul) and p.u. (m:u) for target_bus_name
-            volt_kv_col = match_elem_col(volt_kv_candidates, target_bus_name)
+            # 2. Voltage column selection: find both direct kV (m:Ul) and p.u. (m:u)
+            if prefer_gen_channels and target_gen_name:
+                volt_kv_col = match_elem_col(volt_kv_candidates, target_gen_name)
+                if volt_kv_col == -1:
+                    volt_kv_col = match_elem_col(volt_kv_candidates, target_bus_name)
+                volt_pu_col = match_elem_col(volt_pu_candidates, target_gen_name)
+                if volt_pu_col == -1:
+                    volt_pu_col = match_elem_col(volt_pu_candidates, target_bus_name)
+            else:
+                volt_kv_col = match_elem_col(volt_kv_candidates, target_bus_name)
+                volt_pu_col = match_elem_col(volt_pu_candidates, target_bus_name)
+
             if volt_kv_col == -1 and volt_kv_candidates:
                 volt_kv_col = volt_kv_candidates[0]
-
-            volt_pu_col = match_elem_col(volt_pu_candidates, target_bus_name)
             if volt_pu_col == -1 and volt_pu_candidates:
                 volt_pu_col = volt_pu_candidates[0]
 
-            # 3. Active & Reactive Power column selection at target_bus_name:
-            # Priority 1: Direct bus power on target_bus_name (m:Pflow / m:Pout / m:P) if non-zero
-            # Priority 2: Connected healthy branches/elements at target_bus_name (bus_connected_names)
-            # Priority 3: Tripped element / generator (target_elem_name / target_gen_name)
+            # 3. Active & Reactive Power column selection:
             def col_has_signal(c_idx: int) -> bool:
                 if c_idx < 0:
                     return False
@@ -1042,39 +1290,43 @@ class DynamicSimEngine:
                         return True
                 return False
 
-            p_col = match_elem_col(p_candidates, target_bus_name)
-            q_col = match_elem_col(q_candidates, target_bus_name)
-            if not col_has_signal(p_col):
-                p_col = -1
-            if not col_has_signal(q_col):
-                q_col = -1
-
-            if (p_col == -1 or q_col == -1) and bus_connected_names:
-                for b_elem_name in bus_connected_names:
-                    if p_col == -1:
-                        cand_p = match_elem_col(p_candidates, b_elem_name)
-                        if col_has_signal(cand_p):
-                            p_col = cand_p
-                    if q_col == -1:
-                        cand_q = match_elem_col(q_candidates, b_elem_name)
-                        if col_has_signal(cand_q):
-                            q_col = cand_q
-                    if p_col != -1 and q_col != -1:
-                        break
-
-            telem_target = target_elem_name or target_gen_name
-            if p_col == -1:
-                p_col = match_elem_col(p_candidates, telem_target)
-            if q_col == -1:
-                q_col = match_elem_col(q_candidates, telem_target)
-            if p_col == -1 and target_gen_name:
+            if prefer_gen_channels and target_gen_name:
                 p_col = match_elem_col(p_candidates, target_gen_name)
-            if q_col == -1 and target_gen_name:
                 q_col = match_elem_col(q_candidates, target_gen_name)
-            if p_col == -1 and p_candidates:
-                p_col = p_candidates[0]
-            if q_col == -1 and q_candidates:
-                q_col = q_candidates[0]
+            else:
+                p_col = match_elem_col(p_candidates, target_bus_name)
+                q_col = match_elem_col(q_candidates, target_bus_name)
+                if not col_has_signal(p_col):
+                    p_col = -1
+                if not col_has_signal(q_col):
+                    q_col = -1
+
+                if (p_col == -1 or q_col == -1) and bus_connected_names:
+                    for b_elem_name in bus_connected_names:
+                        if p_col == -1:
+                            cand_p = match_elem_col(p_candidates, b_elem_name)
+                            if col_has_signal(cand_p):
+                                p_col = cand_p
+                        if q_col == -1:
+                            cand_q = match_elem_col(q_candidates, b_elem_name)
+                            if col_has_signal(cand_q):
+                                q_col = cand_q
+                        if p_col != -1 and q_col != -1:
+                            break
+
+                telem_target = target_elem_name or target_gen_name
+                if p_col == -1:
+                    p_col = match_elem_col(p_candidates, telem_target)
+                if q_col == -1:
+                    q_col = match_elem_col(q_candidates, telem_target)
+                if p_col == -1 and target_gen_name:
+                    p_col = match_elem_col(p_candidates, target_gen_name)
+                if q_col == -1 and target_gen_name:
+                    q_col = match_elem_col(q_candidates, target_gen_name)
+                if p_col == -1 and p_candidates:
+                    p_col = p_candidates[0]
+                if q_col == -1 and q_candidates:
+                    q_col = q_candidates[0]
 
             # Record the exact element name (and terminal/cubicle side) used for P(t) and Q(t)
             pq_measured_element = target_bus_name or target_elem_name or target_gen_name or ""
@@ -1531,6 +1783,12 @@ class DynamicSimEngine:
             v_min = float(np.min(volt_vec))
 
         volt_kv_vec = np.round(volt_vec * float(nominal_voltage_kv), 3)
+        _, _, f_nadir = find_transient_nadir(
+            t_vec,
+            freq_vec,
+            event_type=event_type,
+            fault_clearing_time_ms=fault_clearing_time_ms
+        )
 
         out_payload = {
             "event_type": event_type,
@@ -1552,6 +1810,68 @@ class DynamicSimEngine:
             "monitored_bus_name": monitored_bus_name or "PCC Bus",
             "is_live_pf": False
         }
+
+        # Populate synthetic generator_dynamics in offline physics fallback mode
+        synth_gens = {}
+        default_gen_specs = [
+            ("PLTN_SMR_1", 50.0, 15.0, True),
+            ("PLTG MPP Air Anyir 1", 45.0, 14.0, False),
+            ("PLTU Air Anyir 1", 30.0, 10.0, False),
+            ("PLTD Merawang", 25.0, 8.0, False),
+        ]
+        t_el_str = str(target_element_name or "").lower()
+        for idx_g, (g_nm, g_p0, g_q0, is_smr_g) in enumerate(default_gen_specs):
+            if is_smr_g and not with_smr:
+                continue
+            g_f = np.round(freq_vec - 0.01 * idx_g * np.sin(np.pi * np.clip((t_vec - 1.0) / 1.8, 0, 1)), 3)
+            g_v_pu = np.round(np.clip(volt_vec * (1.0 - 0.003 * idx_g), 0.1, 1.15), 4)
+            g_v_kv = np.round(g_v_pu * float(nominal_voltage_kv), 3)
+            is_tripped_g = (g_nm.lower() in t_el_str) or (is_smr_g and "smr" in evt_lower) or (not is_smr_g and idx_g == 1 and "gen" in evt_lower)
+            if is_tripped_g:
+                g_p = np.where(t_vec < 1.0, g_p0 * load_factor, 0.0)
+                g_q = np.where(t_vec < 1.0, g_q0 * load_factor, 0.0)
+            else:
+                # Governor droop pickup / response on online generators
+                delta_f = (float(nominal_freq_hz) - g_f) / max(1.0, float(nominal_freq_hz))
+                g_p = np.round(g_p0 * load_factor * (1.0 + 12.0 * delta_f), 2)
+                g_q = np.round(g_q0 * load_factor * (1.0 + 2.5 * (1.0 - g_v_pu)), 2)
+            synth_gens[g_nm] = {
+                "gen_name": g_nm,
+                "bus_name": monitored_bus_name or "PCC Bus",
+                "nominal_voltage_kv": float(nominal_voltage_kv),
+                "outserv": False,
+                "frequency_hz": g_f.tolist(),
+                "voltage_pu": g_v_pu.tolist(),
+                "voltage_kv": g_v_kv.tolist(),
+                "active_power_mw": np.round(g_p, 2).tolist(),
+                "reactive_power_mvar": np.round(g_q, 2).tolist(),
+            }
+        out_payload["generator_dynamics"] = synth_gens
+
+        if "load" in evt_lower and target_element_name:
+            parts = [p.strip() for p in str(target_element_name).split("|") if p.strip()]
+            if parts:
+                out_payload["monitored_bus_name"] = parts[0]
+                multi_series = []
+                for idx_b, b_lbl in enumerate(parts):
+                    scale_b = max(0.5, 1.0 - 0.12 * idx_b)
+                    f_b = np.round(freq_vec - 0.015 * idx_b * np.sin(np.pi * np.clip((t_vec - 1.0) / 2.0, 0, 1)), 3)
+                    v_b_pu = np.round(np.clip(volt_vec * (1.0 - 0.004 * idx_b), 0.85, 1.10), 4)
+                    v_b_kv = np.round(v_b_pu * float(nominal_voltage_kv), 3)
+                    p_b = np.round(p_vec * scale_b, 2)
+                    q_b = np.round(q_vec * scale_b, 2)
+                    multi_series.append({
+                        "bus_name": b_lbl,
+                        "nominal_voltage_kv": float(nominal_voltage_kv),
+                        "pq_measured_element": f"{b_lbl} Loads",
+                        "frequency_hz": f_b.tolist(),
+                        "voltage_pu": v_b_pu.tolist(),
+                        "voltage_kv": v_b_kv.tolist(),
+                        "active_power_mw": p_b.tolist(),
+                        "reactive_power_mvar": q_b.tolist()
+                    })
+                if len(multi_series) >= 1:
+                    out_payload["multi_bus_series"] = multi_series
 
         if ("n-2" in evt_lower or "n2" in evt_lower) and target_element_name and "|" in target_element_name:
             parts = [p.strip() for p in target_element_name.split("|") if p.strip()]
@@ -1629,6 +1949,8 @@ class DynamicSimEngine:
                 target_element_2_name=target_element_2_name
             )
             target_elem_2 = getattr(self, "_last_target_elem_2", None)
+            monitored_load_buses = getattr(self, "_last_monitored_load_buses", []) or []
+            substation_loads_map = getattr(self, "_last_substation_loads_map", {}) or {}
 
             # 3. Setup Monitored Elements & ElmRes
             # For N-2 Line Trip: check if target_elem and target_elem_2 share a common terminal bus.
@@ -1637,7 +1959,9 @@ class DynamicSimEngine:
             monitored_bus = None
             monitored_bus_2 = None
 
-            if target_elem_2 is not None:
+            if monitored_load_buses:
+                monitored_bus = monitored_load_buses[0]
+            elif target_elem_2 is not None:
                 terms_1 = self._get_line_terminal_buses(target_elem)
                 terms_2 = self._get_line_terminal_buses(target_elem_2)
                 names_2 = {safe_get_attr(b, "loc_name", ""): b for b in terms_2 if safe_get_attr(b, "loc_name", "")}
@@ -1677,14 +2001,44 @@ class DynamicSimEngine:
             target_gen = None
             if "smr" in event_type.lower() or "gen" in event_type.lower():
                 target_gen = target_elem
+            elif with_smr:
+                smr_list = parse_smr_names(smr_name)
+                target_gen = self._find_element(app, "ElmSym", smr_list[0] if smr_list else smr_name)
             else:
-                target_gen = self._find_element(app, "ElmSym", smr_name)
+                # In Without-SMR scenarios, never monitor the out-of-service SMR; pick an in-service generator
+                for g_cand in (app.GetCalcRelevantObjects("*.ElmSym") or []):
+                    if int(safe_get_attr(g_cand, "outserv", 0) or 0) == 0:
+                        target_gen = g_cand
+                        break
 
             # Register channels for monitored_bus (m:fehz, m:Ul, m:Pflow, m:Qflow), connected bus branches (exact cubicle side), and target_elem
             bus_connected_elems = self._get_bus_connected_elements(app, monitored_bus, exclude_elem=target_elem, exclude_elem_2=target_elem_2)
             bus_connected_names = [safe_get_attr(e, "loc_name", "") for e in bus_connected_elems if e]
             monitored = [monitored_bus] + bus_connected_elems + [target_elem, target_gen]
             res_obj = self._setup_res_variables(app, monitored, monitored_bus=monitored_bus)
+
+            # Register all selected Load Substation Buses and their tripped loads/connected branches into ElmRes
+            multi_load_bus_meta = []
+            if monitored_load_buses:
+                for b_ld_obj in monitored_load_buses:
+                    b_ld_nm = safe_get_attr(b_ld_obj, "loc_name", "")
+                    if not b_ld_nm:
+                        continue
+                    b_ld_nom_kv = self._get_bus_nominal_kv(b_ld_obj)
+                    ld_objs_at_b = substation_loads_map.get(b_ld_nm, [])
+                    conn_elems_b = self._get_bus_connected_elements(app, b_ld_obj)
+                    conn_names_b = [safe_get_attr(e, "loc_name", "") for e in conn_elems_b if e]
+                    ld_names_b = [safe_get_attr(e, "loc_name", "") for e in ld_objs_b if e] if (ld_objs_b := ld_objs_at_b) else []
+                    self._setup_res_variables(app, [b_ld_obj] + ld_objs_at_b + conn_elems_b, monitored_bus=b_ld_obj)
+                    multi_load_bus_meta.append({
+                        "bus_obj": b_ld_obj,
+                        "bus_name": b_ld_nm,
+                        "nominal_kv": b_ld_nom_kv,
+                        "load_objs": ld_objs_at_b,
+                        "load_names": ld_names_b,
+                        "conn_elems": conn_elems_b,
+                        "conn_names": conn_names_b
+                    })
 
             bus_2_connected_elems = []
             bus_2_connected_names = []
@@ -1694,17 +2048,79 @@ class DynamicSimEngine:
                 monitored_2 = [monitored_bus_2] + bus_2_connected_elems + [target_elem_2]
                 self._setup_res_variables(app, monitored_2, monitored_bus=monitored_bus_2)
 
+            # Register ALL generators (ElmSym) and their connected terminal buses into ElmRes so the user can inspect any generator's f(t), V(t), P(t), Q(t)
+            all_gen_meta = []
+            seen_gen_names = set()
+            for g_obj in (app.GetCalcRelevantObjects("*.ElmSym") or []):
+                g_nm = safe_get_attr(g_obj, "loc_name", "")
+                if not g_nm or g_nm in seen_gen_names:
+                    continue
+                seen_gen_names.add(g_nm)
+                g_outserv = int(safe_get_attr(g_obj, "outserv", 0) or 0) != 0
+                g_bus_obj = self._get_connected_bus(g_obj)
+                g_bus_nm = safe_get_attr(g_bus_obj, "loc_name", "") if g_bus_obj else ""
+                g_nom_kv = self._get_bus_nominal_kv(g_bus_obj) if g_bus_obj else nominal_voltage_kv
+                self._setup_res_variables(app, [g_bus_obj, g_obj] if g_bus_obj else [g_obj], monitored_bus=g_bus_obj)
+                all_gen_meta.append({
+                    "gen_obj": g_obj,
+                    "gen_name": g_nm,
+                    "bus_obj": g_bus_obj,
+                    "bus_name": g_bus_nm or monitored_bus_name,
+                    "nominal_kv": float(g_nom_kv),
+                    "outserv": bool(g_outserv),
+                })
+
+            # Remove any stale exported CSV from previous scenario runs so failed runs never read stale waveforms
+            try:
+                scratch_dir_clean = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scratch")
+                stale_csv = os.path.join(scratch_dir_clean, "last_pf_rms_export.csv")
+                if os.path.exists(stale_csv):
+                    os.remove(stale_csv)
+            except Exception:
+                pass
+
+            def _make_rms_error_payload(err_msg: str, err_code: int = 1) -> Dict[str, Any]:
+                self._clear_events(evt_folder)
+                return {
+                    "sim_success": False,
+                    "sim_error": err_msg,
+                    "pf_error_code": int(err_code),
+                    "event_type": event_type,
+                    "fault_clearing_time_ms": fault_clearing_time_ms,
+                    "sim_duration_sec": sim_duration_sec,
+                    "time_sec": [],
+                    "frequency_hz": [],
+                    "nominal_freq_hz": nominal_freq_hz,
+                    "voltage_pu": [],
+                    "voltage_kv": [],
+                    "nominal_voltage_kv": nominal_voltage_kv,
+                    "active_power_mw": [],
+                    "reactive_power_mvar": [],
+                    "freq_nadir_hz": 0.0,
+                    "min_voltage_pu": 0.0,
+                    "min_voltage_kv": 0.0,
+                    "target_element": target_element_name or event_type,
+                    "pq_measured_element": target_element_name or event_type,
+                    "monitored_bus_name": monitored_bus_name,
+                    "is_live_pf": True,
+                }
+
             # 3c. Execute Load Flow (ComLdf) to establish steady-state operating point
             # ComInc REQUIRES a converged load flow to calculate valid initial conditions.
             ldf = app.GetFromStudyCase("ComLdf")
             if not ldf:
                 ldf = app.CreateObject("ComLdf", "Load Flow")
+            err_ldf = 0
             if ldf:
                 try:
                     ldf.SetAttribute("iopt_net", 0)  # AC Balanced Load Flow
+                    clear_pf_output(app)
                     err_ldf = ldf.Execute()
                     if err_ldf != 0:
-                        logger.warning(f"ComLdf.Execute() returned status code {err_ldf}")
+                        pf_err = extract_pf_output_errors(app, f"Pre-fault load flow did not converge (ComLdf code {err_ldf}).")
+                        full_err = f"PowerFactory Pre-Fault Load Flow Failed (ComLdf code {err_ldf}): {pf_err}"
+                        logger.error(full_err)
+                        return _make_rms_error_payload(full_err, err_ldf)
                     else:
                         logger.info("ComLdf (Load Flow) converged successfully prior to dynamic initial conditions.")
                 except Exception as ex:
@@ -1757,6 +2173,7 @@ class DynamicSimEngine:
                             pass
 
                 try:
+                    clear_pf_output(app)
                     ret_inc = inc.Execute()
                 except Exception as ex:
                     logger.debug(f"ComInc execute note: {ex}")
@@ -1772,6 +2189,7 @@ class DynamicSimEngine:
                         except Exception:
                             pass
                     try:
+                        clear_pf_output(app)
                         ret_inc = inc.Execute()
                     except Exception:
                         pass
@@ -1800,13 +2218,22 @@ class DynamicSimEngine:
                             logger.info(f"Temporarily bypassed {len(disabled_controllers)} uninitialized composite/DSL controller(s) to allow machine RMS simulation.")
                             if ldf:
                                 ldf.Execute()
+                            clear_pf_output(app)
                             ret_inc = inc.Execute()
                     except Exception as ex:
                         logger.debug(f"Stage B controller recovery note: {ex}")
 
                 # In PowerFactory: code 0 or 1 = initialized, >=2 = fatal error
                 if ret_inc >= 2:
-                    logger.warning(f"ComInc.Execute() returned error status code {ret_inc} (Initial Conditions failed to calculate)")
+                    pf_err = extract_pf_output_errors(app, f"Initial conditions calculation failed (ComInc code {ret_inc}).")
+                    for comp in disabled_controllers:
+                        try:
+                            comp.SetAttribute("outserv", 0)
+                        except Exception:
+                            pass
+                    full_err = f"PowerFactory Initial Conditions Failed (ComInc code {ret_inc}): {pf_err}"
+                    logger.error(full_err)
+                    return _make_rms_error_payload(full_err, ret_inc)
                 else:
                     logger.info(f"ComInc.Execute() completed with status code {ret_inc}")
 
@@ -1815,6 +2242,7 @@ class DynamicSimEngine:
             if not sim:
                 sim = app.CreateObject("ComSim", "Run Simulation")
 
+            ret_sim = 0
             if sim:
                 try:
                     sim.SetAttribute("tstop", float(sim_duration_sec))
@@ -1822,9 +2250,18 @@ class DynamicSimEngine:
                     pass
 
                 try:
+                    clear_pf_output(app)
                     ret_sim = sim.Execute()
                     if ret_sim != 0:
-                        logger.warning(f"ComSim.Execute() returned status code {ret_sim}")
+                        pf_err = extract_pf_output_errors(app, f"RMS time-domain simulation failed (ComSim code {ret_sim}).")
+                        for comp in disabled_controllers:
+                            try:
+                                comp.SetAttribute("outserv", 0)
+                            except Exception:
+                                pass
+                        full_err = f"PowerFactory RMS Simulation Failed (ComSim code {ret_sim}): {pf_err}"
+                        logger.error(full_err)
+                        return _make_rms_error_payload(full_err, ret_sim)
                 except Exception as ex:
                     logger.debug(f"ComSim execute note: {ex}")
 
@@ -1890,6 +2327,104 @@ class DynamicSimEngine:
                             bus_connected_elems=bus_2_connected_elems
                         )
 
+                multi_bus_series = []
+                if multi_load_bus_meta:
+                    scratch_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scratch")
+                    persistent_copy_path = os.path.join(scratch_dir, "last_pf_rms_export.csv")
+                    has_csv = os.path.exists(persistent_copy_path) and os.path.getsize(persistent_copy_path) > 50
+                    for bm in multi_load_bus_meta:
+                        b_obj_i = bm["bus_obj"]
+                        b_nm_i = bm["bus_name"]
+                        b_kv_i = bm["nominal_kv"]
+                        ld_objs_i = bm["load_objs"]
+                        ld_names_i = bm["load_names"]
+                        conn_elems_i = bm["conn_elems"]
+                        conn_names_i = bm["conn_names"]
+                        first_ld_obj_i = ld_objs_i[0] if ld_objs_i else target_elem
+                        first_ld_nm_i = ld_names_i[0] if ld_names_i else t_elem_name
+
+                        b_data_i = None
+                        if has_csv:
+                            b_data_i = self._parse_pf_exported_csv(
+                                persistent_copy_path,
+                                target_gen_name=t_gen_name,
+                                target_bus_name=b_nm_i,
+                                target_elem_name=first_ld_nm_i,
+                                nominal_freq_hz=nominal_freq_hz,
+                                nominal_voltage_kv=b_kv_i,
+                                bus_connected_names=ld_names_i + conn_names_i
+                            )
+                        if not b_data_i:
+                            b_data_i = self._extract_via_elmres_direct(
+                                res_obj,
+                                target_gen,
+                                b_obj_i,
+                                first_ld_obj_i,
+                                nominal_freq_hz=nominal_freq_hz,
+                                nominal_voltage_kv=b_kv_i,
+                                bus_connected_elems=ld_objs_i + conn_elems_i
+                            )
+                        if b_data_i and len(b_data_i.get("frequency_hz", [])) > 5:
+                            multi_bus_series.append({
+                                "bus_name": b_nm_i,
+                                "nominal_voltage_kv": float(b_data_i.get("nominal_voltage_kv", b_kv_i)),
+                                "pq_measured_element": b_data_i.get("pq_measured_element") or first_ld_nm_i or b_nm_i,
+                                "frequency_hz": b_data_i["frequency_hz"],
+                                "voltage_pu": b_data_i["voltage_pu"],
+                                "voltage_kv": b_data_i.get("voltage_kv") or [round(v * b_kv_i, 3) for v in b_data_i["voltage_pu"]],
+                                "active_power_mw": b_data_i.get("active_power_mw", []),
+                                "reactive_power_mvar": b_data_i.get("reactive_power_mvar", [])
+                            })
+
+                # Extract per-generator dynamic series (f(t), V(t), P(t), Q(t)) for all generators in the project
+                generator_dynamics_map = {}
+                if all_gen_meta:
+                    scratch_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scratch")
+                    persistent_copy_path = os.path.join(scratch_dir, "last_pf_rms_export.csv")
+                    has_csv = os.path.exists(persistent_copy_path) and os.path.getsize(persistent_copy_path) > 50
+                    for gm in all_gen_meta:
+                        g_obj_i = gm["gen_obj"]
+                        g_nm_i = gm["gen_name"]
+                        g_bus_obj_i = gm["bus_obj"]
+                        g_bus_nm_i = gm["bus_name"]
+                        g_kv_i = gm["nominal_kv"]
+                        g_outserv_i = gm["outserv"]
+
+                        g_data_i = None
+                        if has_csv:
+                            g_data_i = self._parse_pf_exported_csv(
+                                persistent_copy_path,
+                                target_gen_name=g_nm_i,
+                                target_bus_name=g_bus_nm_i,
+                                target_elem_name=g_nm_i,
+                                nominal_freq_hz=nominal_freq_hz,
+                                nominal_voltage_kv=g_kv_i,
+                                bus_connected_names=[g_nm_i],
+                                prefer_gen_channels=True
+                            )
+                        if not g_data_i:
+                            g_data_i = self._extract_via_elmres_direct(
+                                res_obj,
+                                g_obj_i,
+                                g_bus_obj_i or monitored_bus,
+                                g_obj_i,
+                                nominal_freq_hz=nominal_freq_hz,
+                                nominal_voltage_kv=g_kv_i,
+                                bus_connected_elems=[g_obj_i]
+                            )
+                        if g_data_i and len(g_data_i.get("frequency_hz", [])) > 5:
+                            generator_dynamics_map[g_nm_i] = {
+                                "gen_name": g_nm_i,
+                                "bus_name": g_bus_nm_i,
+                                "nominal_voltage_kv": float(g_data_i.get("nominal_voltage_kv", g_kv_i)),
+                                "outserv": bool(g_outserv_i),
+                                "frequency_hz": g_data_i["frequency_hz"],
+                                "voltage_pu": g_data_i["voltage_pu"],
+                                "voltage_kv": g_data_i.get("voltage_kv") or [round(v * g_kv_i, 3) for v in g_data_i["voltage_pu"]],
+                                "active_power_mw": g_data_i.get("active_power_mw", []),
+                                "reactive_power_mvar": g_data_i.get("reactive_power_mvar", []),
+                            }
+
             # Clean up events so project remains clean
             self._clear_events(evt_folder)
 
@@ -1899,20 +2434,28 @@ class DynamicSimEngine:
                 and len(live_data.get("frequency_hz", [])) > 5
                 and len(live_data.get("voltage_pu", [])) > 5
             ):
+                t_vec_live = live_data["time_sec"]
                 f_vec = live_data["frequency_hz"]
                 v_vec = live_data["voltage_pu"]
                 v_kv_vec = live_data.get("voltage_kv") or [round(v * nominal_voltage_kv, 3) for v in v_vec]
                 eff_nom_freq = float(live_data.get("nominal_freq_hz", nominal_freq_hz))
                 eff_nom_kv = float(live_data.get("nominal_voltage_kv", nominal_voltage_kv))
-                f_nadir = float(np.max(f_vec)) if "load" in event_type.lower() else float(np.min(f_vec))
+                _, _, f_nadir = find_transient_nadir(
+                    t_vec_live,
+                    f_vec,
+                    event_type=event_type,
+                    fault_clearing_time_ms=fault_clearing_time_ms
+                )
                 v_min = float(np.min(v_vec))
                 v_min_kv = float(np.min(v_kv_vec))
 
                 ret_payload = {
+                    "sim_success": True,
+                    "sim_error": "",
                     "event_type": event_type,
                     "fault_clearing_time_ms": fault_clearing_time_ms,
                     "sim_duration_sec": sim_duration_sec,
-                    "time_sec": live_data["time_sec"],
+                    "time_sec": t_vec_live,
                     "frequency_hz": f_vec,
                     "nominal_freq_hz": eff_nom_freq,
                     "voltage_pu": v_vec,
@@ -1928,6 +2471,24 @@ class DynamicSimEngine:
                     "monitored_bus_name": monitored_bus_name,
                     "is_live_pf": True
                 }
+
+                if generator_dynamics_map:
+                    ret_payload["generator_dynamics"] = generator_dynamics_map
+
+                if multi_bus_series:
+                    valid_multi = [b for b in multi_bus_series if len(b.get("frequency_hz", [])) == len(f_vec)]
+                    if valid_multi:
+                        ret_payload["multi_bus_series"] = valid_multi
+                        if "load" in event_type.lower():
+                            f_peak_all = max(
+                                find_transient_nadir(t_vec_live, b["frequency_hz"], event_type=event_type, fault_clearing_time_ms=fault_clearing_time_ms)[2]
+                                for b in valid_multi
+                            )
+                            ret_payload["freq_nadir_hz"] = round(f_peak_all, 2)
+                        v_min_pu_all = min(float(np.min(b["voltage_pu"])) for b in valid_multi)
+                        v_min_kv_all = min(float(np.min(b["voltage_kv"])) for b in valid_multi)
+                        ret_payload["min_voltage_pu"] = round(v_min_pu_all, 3)
+                        ret_payload["min_voltage_kv"] = round(v_min_kv_all, 2)
 
                 if (
                     live_data_2
@@ -1948,7 +2509,12 @@ class DynamicSimEngine:
                     ret_payload["reactive_power_2_mvar"] = live_data_2.get("reactive_power_mvar", [])
                     ret_payload["pq_measured_element_2"] = live_data_2.get("pq_measured_element") or monitored_bus_2_name
                     # Evaluate compliance against worst-case of both buses
-                    f2_nadir = float(np.min(f2_vec))
+                    _, _, f2_nadir = find_transient_nadir(
+                        t_vec_live,
+                        f2_vec,
+                        event_type=event_type,
+                        fault_clearing_time_ms=fault_clearing_time_ms
+                    )
                     v2_min = float(np.min(v2_vec))
                     v2_min_kv = float(np.min(v2_kv_vec))
                     ret_payload["freq_nadir_hz"] = round(min(f_nadir, f2_nadir), 2)
@@ -1961,7 +2527,13 @@ class DynamicSimEngine:
                 )
                 return ret_payload
 
-        # Offline / Fallback when PowerFactory is disconnected or models lack dynamic controllers
+            # If connected to live PowerFactory and no valid time-series data was produced, report simulation error honestly
+            return _make_rms_error_payload(
+                "PowerFactory RMS simulation finished without producing valid ElmRes time-series channels.",
+                1,
+            )
+
+        # Offline / Fallback ONLY when PowerFactory is disconnected (Grid Simulation Mode)
         target_cap = 150.0
         if target_element_name and "45" in target_element_name:
             target_cap = 45.0

@@ -33,6 +33,68 @@ def is_low_load_scenario(scenario_name: str, load_factor: float = 1.0) -> bool:
     return "lwbp" in s_lower or "low" in words or "off-peak" in s_lower or "minimum" in words or "min" in words
 
 
+def parse_smr_names(smr_name: Optional[str]) -> list:
+    """Splits a single SMR name or '|'-delimited multi-SMR string into clean generator names."""
+    if not smr_name:
+        return []
+    return [s.strip() for s in str(smr_name).split("|") if s.strip()]
+
+
+def is_smr_generator_name(gen_name: str, smr_name: Optional[str] = None) -> bool:
+    """Checks whether gen_name belongs to the selected/mapped SMR unit(s)."""
+    g_low = (gen_name or "").strip().lower()
+    if not g_low:
+        return False
+    names = parse_smr_names(smr_name)
+    if names:
+        return g_low in {n.lower() for n in names}
+    return any(kw in g_low for kw in ("smr", "thorcon", "pltn", "reaktor"))
+
+
+def clear_pf_output(app) -> None:
+    """Clears PowerFactory's output window prior to running a calculation command."""
+    try:
+        if app and hasattr(app, "GetOutputWindow"):
+            ow = app.GetOutputWindow()
+            if ow:
+                ow.Clear()
+    except Exception:
+        pass
+
+
+def extract_pf_output_errors(app, fallback_msg: str = "PowerFactory solver calculation failed.") -> str:
+    """Extracts human-readable error descriptions directly from PowerFactory's OutputWindow."""
+    try:
+        if app and hasattr(app, "GetOutputWindow"):
+            ow = app.GetOutputWindow()
+            if ow:
+                lines = ow.GetContent() or []
+                err_lines = []
+                for ln in lines:
+                    s = " ".join(str(ln).strip().split())
+                    if not s or "---" in s:
+                        continue
+                    s_low = s.lower()
+                    if (
+                        s_low.startswith("err")
+                        or "error" in s_low
+                        or "differ" in s_low
+                        or "cannot" in s_low
+                        or "not executed" in s_low
+                        or "not possible" in s_low
+                        or "not valid" in s_low
+                    ):
+                        if s_low.startswith("err"):
+                            s = s.split("-", 1)[-1].strip() if "-" in s else s
+                        if s and s not in err_lines:
+                            err_lines.append(s)
+                if err_lines:
+                    return " | ".join(err_lines[:4])
+    except Exception:
+        pass
+    return fallback_msg
+
+
 class SteadyStateEngine:
     """Executes Load Flow and Short Circuit calculations inside DIgSILENT PowerFactory."""
 
@@ -72,14 +134,10 @@ class SteadyStateEngine:
             if target_obj:
                 try:
                     if active_scen:
-                        if active_scen == target_obj:
-                            logger.info(f"Target Scenario Object '{safe_get_attr(target_obj, 'loc_name')}' is already active.")
-                            return True
-                        else:
-                            try:
-                                active_scen.Deactivate()
-                            except Exception:
-                                pass
+                        try:
+                            active_scen.Deactivate()
+                        except Exception:
+                            pass
                     err = target_obj.Activate()
                     if err == 0:
                         logger.info(f"Successfully activated PowerFactory Scenario Object '{safe_get_attr(target_obj, 'loc_name')}'")
@@ -112,7 +170,7 @@ class SteadyStateEngine:
                             s_name = safe_get_attr(s, "loc_name", "")
                             if s_name and (s_name.lower() == target_name.lower() or target_name.lower() in s_name.lower() or s_name.lower() in target_name.lower()):
                                 try:
-                                    if active_scen and active_scen != s:
+                                    if active_scen:
                                         try:
                                             active_scen.Deactivate()
                                         except Exception:
@@ -144,21 +202,58 @@ class SteadyStateEngine:
         app = self.connector.app
         try:
             # 1. Toggle SMR Generator Out-of-Service status for With SMR vs Without SMR comparison
-            gens = app.GetCalcRelevantObjects("*.ElmSym") or []
+            gens = list(app.GetCalcRelevantObjects("*.ElmSym") or [])
+            proj_cur = app.GetActiveProject()
+            if proj_cur:
+                seen_g_fn = {g.GetFullName() for g in gens if hasattr(g, "GetFullName")}
+                for g_ex in (proj_cur.GetContents("*.ElmSym", 1) or []):
+                    fn = g_ex.GetFullName()
+                    if "IntTemplate" not in fn and fn not in seen_g_fn:
+                        seen_g_fn.add(fn)
+                        gens.append(g_ex)
+            toggled_smr_gens = []
             for g in gens:
                 name = safe_get_attr(g, "loc_name", "")
-                is_smr = False
-                if smr_name and (name.lower() == smr_name.lower() or smr_name.lower() in name.lower() or name.lower() in smr_name.lower()):
-                    is_smr = True
-                elif "smr" in name.lower() or "thorcon" in name.lower() or "pltn" in name.lower():
-                    is_smr = True
-
-                if is_smr:
+                if is_smr_generator_name(name, smr_name):
+                    toggled_smr_gens.append(g)
                     try:
                         g.SetAttribute("outserv", 0 if with_smr else 1)
                         logger.info(f"Set generator '{name}' outserv = {0 if with_smr else 1}")
                     except Exception as ex:
                         logger.warning(f"Failed setting outserv for {name}: {ex}")
+
+            # Also toggle tagged GIAT template GSU transformers & composite controllers so Without-SMR has no phantom no-load losses
+            if toggled_smr_gens:
+                smr_lv_terms = set()
+                for sg in toggled_smr_gens:
+                    try:
+                        d_val = safe_get_attr(sg, "desc", [])
+                        is_giat = any("GIAT_SMR_TEMPLATE" in str(x) for x in (d_val if isinstance(d_val, (list, tuple)) else [d_val]))
+                        if is_giat:
+                            b1 = safe_get_attr(sg, "bus1", None)
+                            lv_t = safe_get_attr(b1, "cterm", b1) if b1 else None
+                            if lv_t:
+                                smr_lv_terms.add(lv_t)
+                    except Exception:
+                        pass
+                if smr_lv_terms:
+                    for tr in (app.GetCalcRelevantObjects("*.ElmTr2") or []):
+                        try:
+                            d_tr = safe_get_attr(tr, "desc", [])
+                            if any("GIAT_SMR_TEMPLATE" in str(x) for x in (d_tr if isinstance(d_tr, (list, tuple)) else [d_tr])):
+                                blv = safe_get_attr(tr, "buslv", None)
+                                ct_lv = safe_get_attr(blv, "cterm", blv) if blv else None
+                                if ct_lv in smr_lv_terms:
+                                    tr.SetAttribute("outserv", 0 if with_smr else 1)
+                        except Exception:
+                            pass
+                for comp in (app.GetCalcRelevantObjects("*.ElmComp") or []):
+                    try:
+                        pelm = safe_get_attr(comp, "pelm", []) or []
+                        if any(p in toggled_smr_gens for p in pelm):
+                            comp.SetAttribute("outserv", 0 if with_smr else 1)
+                    except Exception:
+                        pass
 
             # 2. When a native Operation Scenario is active, preserve its internal dispatch and load levels
             if has_native_scenario:
@@ -206,7 +301,40 @@ class SteadyStateEngine:
                 ldf = app.CreateObject("ComLdf", "Load Flow")
 
             ldf.iopt_net = 0 # AC Load Flow, Balanced 3-Phase
+            clear_pf_output(app)
             err = ldf.Execute()
+            if err != 0:
+                pf_err = extract_pf_output_errors(app, f"Load flow did not converge (ComLdf code {err}).")
+                err_full = f"PowerFactory Load Flow Failed (ComLdf code {err}): {pf_err}"
+                logger.error(err_full)
+                return {
+                    "scenario": scenario_name,
+                    "project_name": self.connector.active_project_name,
+                    "sim_success": False,
+                    "sim_error": err_full,
+                    "pf_error_code": int(err),
+                    "bus_voltages_pu": {},
+                    "bus_voltages_kv": {},
+                    "bus_nominal_kv": {},
+                    "bus_powers": {},
+                    "loads": {},
+                    "line_loadings_pct": {},
+                    "generators": {},
+                    "min_voltage_pu": 0.0,
+                    "max_voltage_pu": 0.0,
+                    "max_line_loading_pct": 0.0,
+                    "total_generation_mw": 0.0,
+                    "total_generation_mvar": 0.0,
+                    "total_generation_mva": 0.0,
+                    "total_load_mw": 0.0,
+                    "total_load_mvar": 0.0,
+                    "total_load_mva": 0.0,
+                    "total_loss_mw": 0.0,
+                    "total_loss_mvar": 0.0,
+                    "installed_capacity_mw": 0.0,
+                    "spinning_reserve_mw": 0.0,
+                    "is_live_pf": True,
+                }
 
             # READ ALL ELEMENT OBJECTS DIRECTLY (Collect all buses in backend; visual filtering is done in dashboard_page.py)
             terms = app.GetCalcRelevantObjects("*.ElmTerm") or []
@@ -247,13 +375,22 @@ class SteadyStateEngine:
             for gen in gens:
                 name = safe_get_attr(gen, "loc_name")
                 if name:
-                    p_mw = safe_get_attr(gen, "m:P:bus1", 0.0) or safe_get_attr(gen, "pgini", 0.0)
-                    q_mvar = safe_get_attr(gen, "m:Q:bus1", 0.0) or safe_get_attr(gen, "qgini", 0.0)
+                    outserv = int(safe_get_attr(gen, "outserv", 0) or 0)
+                    is_smr_gen = is_smr_generator_name(name, smr_name)
+
+                    # Strictly zero out SMR in Without-SMR scenarios and any Out-of-Service generator
+                    # (Never fall back to static pgini/qgini when outserv == 1!)
+                    if outserv == 1 or (is_smr_gen and not with_smr):
+                        generators[name] = {"p_mw": 0.0, "q_mvar": 0.0}
+                        continue
+
+                    p_calc = safe_get_attr(gen, "m:P:bus1", None)
+                    q_calc = safe_get_attr(gen, "m:Q:bus1", None)
+                    p_mw = float(p_calc) if p_calc is not None else float(safe_get_attr(gen, "pgini", 0.0) or 0.0)
+                    q_mvar = float(q_calc) if q_calc is not None else float(safe_get_attr(gen, "qgini", 0.0) or 0.0)
                     rated_cap = float(safe_get_attr(gen, "sgn", 0.0) or safe_get_attr(gen, "pgini", 0.0) or 0.0)
-                    outserv = safe_get_attr(gen, "outserv", 0)
-                    if outserv == 0:
-                        installed_cap_mw += rated_cap
-                    generators[name] = {"p_mw": float(p_mw or 0.0), "q_mvar": float(q_mvar or 0.0)}
+                    installed_cap_mw += rated_cap
+                    generators[name] = {"p_mw": float(p_mw), "q_mvar": float(q_mvar)}
 
             # EXTRACT OFFICIAL POWERFACTORY SUMMARY ATTRIBUTES DIRECTLY
             pf_summary = {}
@@ -378,6 +515,13 @@ class SteadyStateEngine:
 
             # 3. Associate generator flows with their connection bus terminals
             for gen in gens:
+                gen_name = safe_get_attr(gen, "loc_name", "") or ""
+                outserv = int(safe_get_attr(gen, "outserv", 0) or 0)
+                is_smr_gen = is_smr_generator_name(gen_name, smr_name)
+
+                if outserv == 1 or (is_smr_gen and not with_smr):
+                    continue
+
                 term_obj = safe_get_attr(gen, "bus1")
                 term_name = ""
                 if term_obj:
@@ -390,8 +534,10 @@ class SteadyStateEngine:
                         if parent_obj and hasattr(parent_obj, "loc_name"):
                             term_name = parent_obj.loc_name
 
-                p_g = float(safe_get_attr(gen, "m:P:bus1", 0.0) or safe_get_attr(gen, "pgini", 0.0) or 0.0)
-                q_g = float(safe_get_attr(gen, "m:Q:bus1", 0.0) or safe_get_attr(gen, "qgini", 0.0) or 0.0)
+                p_calc = safe_get_attr(gen, "m:P:bus1", None)
+                q_calc = safe_get_attr(gen, "m:Q:bus1", None)
+                p_g = float(p_calc) if p_calc is not None else float(safe_get_attr(gen, "pgini", 0.0) or 0.0)
+                q_g = float(q_calc) if q_calc is not None else float(safe_get_attr(gen, "qgini", 0.0) or 0.0)
                 if term_name and term_name in bus_powers:
                     bus_powers[term_name]["p_gen_mw"] += round(abs(p_g), 2)
                     bus_powers[term_name]["q_gen_mvar"] += round(abs(q_g), 2)
@@ -473,6 +619,8 @@ class SteadyStateEngine:
                 "gencos": round(gencos, 2),
                 "loadcos": round(loadcos, 2),
                 "motcos": round(motcos, 2),
+                "sim_success": True,
+                "sim_error": "",
                 "is_live_pf": True
             }
 
@@ -568,19 +716,43 @@ class SteadyStateEngine:
                     target_bus = terms[0]
 
             if target_bus:
-                shc.shcobj = target_bus
-                shc.iopt_allbus = 0  # 0 = Fault at user selected target bus (shcobj)
-                shc.iopt_mshc = 0    # 3-Phase Short Circuit
-                shc.iopt_method = 0  # IEC 60909 Standard Calculation
-                
-                # Explicitly enable thermal, peak, and breaking current calculations in PowerFactory ComShc
-                for opt in ["iopt_ith", "iopt_ip", "iopt_ib", "iopt_asc"]:
+                try:
+                    shc.SetAttribute("shcobj", target_bus)
+                except Exception:
+                    shc.shcobj = target_bus
+                try:
+                    shc.SetAttribute("iopt_allbus", 0)
+                except Exception:
+                    shc.iopt_allbus = 0
+                for attr_k, attr_v in [("iopt_shc", "3psc"), ("iopt_mde", 1), ("iopt_asc", 1)]:
                     try:
-                        shc.SetAttribute(opt, 1)
+                        if shc.HasAttribute(attr_k):
+                            shc.SetAttribute(attr_k, attr_v)
                     except Exception:
                         pass
 
+                clear_pf_output(app)
                 err = shc.Execute()
+                if err != 0:
+                    pcc_name_err = safe_get_attr(target_bus, "loc_name", target_bus_name or "PCC Bus")
+                    pf_err = extract_pf_output_errors(app, f"Short-circuit calculation failed (ComShc code {err}).")
+                    err_full = f"PowerFactory Short-Circuit Failed (ComShc code {err}): {pf_err}"
+                    logger.error(err_full)
+                    return {
+                        "pcc_bus": pcc_name_err,
+                        "sim_success": False,
+                        "sim_error": err_full,
+                        "pf_error_code": int(err),
+                        "short_circuit_power_mva": 0.0,
+                        "short_circuit_current_ka": 0.0,
+                        "peak_current_ka": 0.0,
+                        "breaking_current_ka": 0.0,
+                        "thermal_current_ka": 0.0,
+                        "rx_ratio": 0.0,
+                        "phi_deg": 0.0,
+                        "scpr_ratio": 0.0,
+                        "is_live_pf": True,
+                    }
 
                 # Get nominal line-to-line voltage in kV
                 uknom = float(safe_get_attr(target_bus, "uknom", 0.0) or 0.0)
@@ -673,29 +845,48 @@ class SteadyStateEngine:
 
                 pcc_name = safe_get_attr(target_bus, "loc_name", target_bus_name or "PCC Bus")
 
-                # Get SMR unit active / rated power capacity directly from mapped generator or keywords
-                smr_mw = 100.0
+                # Get total SMR active/rated capacity across all mapped SMR units (for PCC Short Circuit Ratio)
+                smr_mw = 0.0
                 gens = app.GetCalcRelevantObjects("*.ElmSym") or []
-                target_gen = None
-                if smr_name:
-                    for g in gens:
-                        g_name = safe_get_attr(g, "loc_name", "")
-                        if g_name and (smr_name.lower() == g_name.lower() or smr_name.lower() in g_name.lower() or g_name.lower() in smr_name.lower()):
-                            target_gen = g
-                            break
-                if not target_gen:
-                    for g in gens:
-                        g_name = safe_get_attr(g, "loc_name", "").lower()
-                        if "smr" in g_name or "thorcon" in g_name or "pltn" in g_name:
-                            target_gen = g
-                            break
-                if target_gen:
-                    try:
-                        smr_mw = float(safe_get_attr(target_gen, "pgini", 0.0) or safe_get_attr(target_gen, "sgn", 0.0) or 100.0)
-                        if smr_mw <= 0.0:
-                            smr_mw = float(safe_get_attr(target_gen, "sgn", 100.0) or 100.0)
-                    except Exception:
-                        smr_mw = 100.0
+                matched_smr_gens = [g for g in gens if is_smr_generator_name(safe_get_attr(g, "loc_name", ""), smr_name)]
+                if not matched_smr_gens:
+                    matched_smr_gens = [g for g in gens if is_smr_generator_name(safe_get_attr(g, "loc_name", ""), None)]
+                if matched_smr_gens:
+                    # Prefer SMR units connected directly or via GSU to target_bus if multiple POIs exist
+                    pcc_unit_mws = []
+                    all_unit_mws = []
+                    trafos = app.GetCalcRelevantObjects("*.ElmTr2") or []
+                    pcc_lv_terms = set()
+                    if target_bus:
+                        pcc_lv_terms.add(target_bus)
+                        for tr in trafos:
+                            bhv = safe_get_attr(tr, "bushv", None)
+                            blv = safe_get_attr(tr, "buslv", None)
+                            ct_hv = safe_get_attr(bhv, "cterm", bhv) if bhv else None
+                            ct_lv = safe_get_attr(blv, "cterm", blv) if blv else None
+                            if ct_hv == target_bus and ct_lv:
+                                pcc_lv_terms.add(ct_lv)
+                            elif ct_lv == target_bus and ct_hv:
+                                pcc_lv_terms.add(ct_hv)
+                    for sg in matched_smr_gens:
+                        try:
+                            mw = float(safe_get_attr(sg, "pgini", 0.0) or 0.0)
+                            if mw <= 0.0:
+                                mw = float(safe_get_attr(sg, "sgn", 0.0) or 0.0)
+                            if mw > 0.0:
+                                all_unit_mws.append(mw)
+                                b1 = safe_get_attr(sg, "bus1", None)
+                                ct_g = safe_get_attr(b1, "cterm", b1) if b1 else None
+                                if ct_g in pcc_lv_terms:
+                                    pcc_unit_mws.append(mw)
+                        except Exception:
+                            pass
+                    if pcc_unit_mws:
+                        smr_mw = sum(pcc_unit_mws)
+                    elif all_unit_mws:
+                        smr_mw = sum(all_unit_mws)
+                if smr_mw <= 0.0:
+                    smr_mw = 100.0
 
                 scpr = (sk_mva / smr_mw) if smr_mw > 0 and sk_mva > 0 else 0.0
 
@@ -709,6 +900,8 @@ class SteadyStateEngine:
                     "rx_ratio": round(rx_ratio, 3),
                     "phi_deg": round(phi_deg, 1),
                     "scpr_ratio": round(scpr, 2),
+                    "sim_success": True,
+                    "sim_error": "",
                     "is_live_pf": True
                 }
 

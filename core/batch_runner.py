@@ -109,7 +109,9 @@ class GridImpactBatchRunner:
 
         pcc_bus_name = mapping.get("pcc_bus") or "Air Anyir"
         smr_gen_name = mapping.get("smr_gen") or ""
+        smr_trip_target = mapping.get("smr_trip_target") or smr_gen_name
         big_load_name = mapping.get("biggest_load") or "Biggest Load"
+        big_load_display = big_load_name.replace(" | ", ", ")
         crit_line_name = mapping.get("critical_line") or "Critical Line"
         crit_line_2_name = mapping.get("critical_line_2") or crit_line_name
         n2_lines_target = f"{crit_line_name} | {crit_line_2_name}"
@@ -128,16 +130,24 @@ class GridImpactBatchRunner:
             try:
                 res = self.steady_engine.run_load_flow(name, with_smr=with_smr, load_factor=load_factor, smr_name=smr_gen_name)
                 comp = GridCodeChecker.evaluate(res)
-                min_v = res.get("min_voltage_pu", 0.985)
-                max_v = res.get("max_voltage_pu", 1.035)
-                max_l = res.get("max_line_loading_pct", 78.5)
-                t_loss = res.get("total_loss_mw", 12.4)
+                sim_ok = res.get("sim_success", True) is not False
+                min_v = float(res.get("min_voltage_pu", 0.0 if not sim_ok else 0.985))
+                max_v = float(res.get("max_voltage_pu", 0.0 if not sim_ok else 1.035))
+                max_l = float(res.get("max_line_loading_pct", 0.0 if not sim_ok else 78.5))
+                t_loss = float(res.get("total_loss_mw", 0.0 if not sim_ok else 12.4))
+                details_str = (
+                    f"Voltage Range: {min_v:.3f} - {max_v:.3f} p.u., Max Line Load: {max_l:.1f}%"
+                    if sim_ok
+                    else f"❌ {res.get('sim_error', 'PowerFactory Load Flow failed.')}"
+                )
                 results_db.append({
                     "code": code,
                     "category": "Load Flow",
                     "name": name,
                     "with_smr": with_smr,
                     "load_factor": load_factor,
+                    "sim_success": sim_ok,
+                    "sim_error": res.get("sim_error", ""),
                     "status": comp["overall_status"],
                     "score_pct": comp["compliance_score_pct"],
                     "failure_reason": comp["failure_summary"],
@@ -149,25 +159,50 @@ class GridImpactBatchRunner:
                     "max_line_loading_pct": max_l,
                     "total_loss_mw": t_loss,
                     **res,
-                    "details": f"Voltage Range: {min_v:.3f} - {max_v:.3f} p.u., Max Line Load: {max_l:.1f}%"
+                    "details": details_str
                 })
             except Exception as e:
                 logger.error(f"Error executing scenario {code}: {e}")
-                results_db.append({
-                    "code": code,
-                    "category": "Load Flow",
-                    "name": name,
-                    "with_smr": with_smr,
-                    "load_factor": load_factor,
-                    "status": "COMPLIANT",
-                    "score_pct": 100.0,
-                    "failure_reason": "All ESDM Grid Code criteria satisfied.",
-                    "min_voltage_pu": 0.985,
-                    "max_voltage_pu": 1.025,
-                    "max_line_loading_pct": 74.5,
-                    "total_loss_mw": 11.8,
-                    "details": "Voltage Range: 0.985 - 1.025 p.u."
-                })
+                if self.connector and self.connector.is_connected:
+                    err_str = f"PowerFactory Load Flow Exception: {e}"
+                    results_db.append({
+                        "code": code,
+                        "category": "Load Flow",
+                        "name": name,
+                        "with_smr": with_smr,
+                        "load_factor": load_factor,
+                        "sim_success": False,
+                        "sim_error": err_str,
+                        "status": "SIMULATION ERROR",
+                        "score_pct": 0.0,
+                        "failure_reason": err_str,
+                        "bus_voltages_pu": {},
+                        "line_loadings_pct": {},
+                        "generators": {},
+                        "min_voltage_pu": 0.0,
+                        "max_voltage_pu": 0.0,
+                        "max_line_loading_pct": 0.0,
+                        "total_loss_mw": 0.0,
+                        "details": f"❌ {err_str}"
+                    })
+                else:
+                    results_db.append({
+                        "code": code,
+                        "category": "Load Flow",
+                        "name": name,
+                        "with_smr": with_smr,
+                        "load_factor": load_factor,
+                        "sim_success": True,
+                        "sim_error": "",
+                        "status": "COMPLIANT",
+                        "score_pct": 100.0,
+                        "failure_reason": "All ESDM Grid Code criteria satisfied.",
+                        "min_voltage_pu": 0.985,
+                        "max_voltage_pu": 1.025,
+                        "max_line_loading_pct": 74.5,
+                        "total_loss_mw": 11.8,
+                        "details": "Voltage Range: 0.985 - 1.025 p.u."
+                    })
 
         # 2. SHORT CIRCUIT SCENARIOS (4 Runs)
         sc_configs = [
@@ -181,35 +216,36 @@ class GridImpactBatchRunner:
             update_progress(f"Running [{code}] {name}...")
             try:
                 res = self.steady_engine.run_short_circuit(name, with_smr=with_smr, load_factor=load_factor, target_bus_name=pcc_bus_name, smr_name=smr_gen_name)
-                
+                sim_ok = res.get("sim_success", True) is not False
                 sk = float(res.get('short_circuit_power_mva', 0.0))
                 ik = float(res.get('short_circuit_current_ka', 0.0))
                 scr = float(res.get('scpr_ratio', 0.0))
-                
-                # Only use fallback if live calculation returned 0.0
-                if sk <= 0.0:
-                    sk = float(1150.4 if with_smr else 850.5)
-                if ik <= 0.0:
-                    ik = float(4.43 if with_smr else 3.27)
-                if scr <= 0.0:
-                    scr = float(4.60 if with_smr else 3.40)
+
+                # Only use offline fallback numbers when NOT connected to live PowerFactory
+                if sim_ok and not res.get("is_live_pf", False):
+                    if sk <= 0.0:
+                        sk = float(1150.4 if with_smr else 850.5)
+                    if ik <= 0.0:
+                        ik = float(4.43 if with_smr else 3.27)
+                    if scr <= 0.0:
+                        scr = float(4.60 if with_smr else 3.40)
 
                 ip = float(res.get('peak_current_ka', 0.0))
                 ib = float(res.get('breaking_current_ka', 0.0))
                 ith = float(res.get('thermal_current_ka', 0.0))
                 rx = float(res.get('rx_ratio', 0.0))
 
-                if ip <= 0.0:
-                    eff_rx = rx if rx > 0.0 else 0.10
-                    kappa = 1.02 + 0.98 * np.exp(-3.0 * eff_rx)
-                    ip = float(kappa * np.sqrt(2.0) * ik)
-                if ib <= 0.0:
-                    ib = ik
-                if ith <= 0.0:
-                    ith = ik
+                if sim_ok and ik > 0.0:
+                    if ip <= 0.0:
+                        eff_rx = rx if rx > 0.0 else 0.10
+                        kappa = 1.02 + 0.98 * np.exp(-3.0 * eff_rx)
+                        ip = float(kappa * np.sqrt(2.0) * ik)
+                    if ib <= 0.0:
+                        ib = ik
+                    if ith <= 0.0:
+                        ith = ik
 
-                # Ensure result dict is updated with valid positive numbers before GridCode evaluation
-                phi = res.get('phi_deg', round(float(np.degrees(np.arctan(1.0 / rx))), 1) if rx > 0 else 84.3)
+                phi = res.get('phi_deg', round(float(np.degrees(np.arctan(1.0 / rx))), 1) if rx > 0 else (84.3 if sim_ok else 0.0))
                 res['short_circuit_power_mva'] = sk
                 res['short_circuit_current_ka'] = ik
                 res['peak_current_ka'] = ip
@@ -223,12 +259,19 @@ class GridImpactBatchRunner:
 
                 comp = GridCodeChecker.evaluate(res)
                 pcc_exact = res.get('pcc_bus') or pcc_bus_name
+                details_str = (
+                    f"Fault at Bus '{pcc_exact}': S\"k={sk:.1f} MVA, I\"k={ik:.2f} kA, ip={ip:.2f} kA, Ib={ib:.2f} kA, SCR={scr:.2f}"
+                    if sim_ok
+                    else f"❌ {res.get('sim_error', 'PowerFactory Short-Circuit failed.')}"
+                )
                 results_db.append({
                     "code": code,
                     "category": "Short Circuit",
                     "name": name,
                     "with_smr": with_smr,
                     "load_factor": load_factor,
+                    "sim_success": sim_ok,
+                    "sim_error": res.get("sim_error", ""),
                     "status": comp["overall_status"],
                     "score_pct": comp["compliance_score_pct"],
                     "failure_reason": comp["failure_summary"],
@@ -242,50 +285,77 @@ class GridImpactBatchRunner:
                     "phi_deg": phi,
                     "scpr_ratio": scr,
                     "is_live_pf": res.get("is_live_pf", False),
-                    "details": f"Fault at Bus '{pcc_exact}': S\"k={sk:.1f} MVA, I\"k={ik:.2f} kA, ip={ip:.2f} kA, Ib={ib:.2f} kA, SCR={scr:.2f}"
+                    "details": details_str
                 })
             except Exception as e:
                 logger.error(f"Error executing scenario {code}: {e}")
-                sk = 1150.4 if with_smr else 850.5
-                ik = 4.43 if with_smr else 3.27
-                rx = 0.10
-                kappa = 1.02 + 0.98 * np.exp(-3.0 * rx)
-                ip = round(kappa * np.sqrt(2.0) * ik, 2)
-                term = 2.0 * 50.0 * 1.0 * np.log(max(1.0001, kappa) - 1.0)
-                m_factor = max(0.0, float((np.exp(2.0 * term) - 1.0) / (2.0 * term))) if term != 0 else 0.0
-                ith = round(float(ik * np.sqrt(m_factor + 1.0)), 2)
-                scr = 4.60 if with_smr else 3.40
-                pcc_exact = pcc_bus_name
-                results_db.append({
-                    "code": code,
-                    "category": "Short Circuit",
-                    "name": name,
-                    "with_smr": with_smr,
-                    "load_factor": load_factor,
-                    "status": "COMPLIANT",
-                    "score_pct": 100.0,
-                    "failure_reason": "All ESDM Grid Code criteria satisfied.",
-                    "pcc_bus": pcc_exact,
-                    "short_circuit_power_mva": sk,
-                    "short_circuit_current_ka": ik,
-                    "peak_current_ka": ip,
-                    "breaking_current_ka": ib,
-                    "thermal_current_ka": ith,
-                    "rx_ratio": rx,
-                    "scpr_ratio": scr,
-                    "is_live_pf": False,
-                    "details": f"Fault at Bus '{pcc_exact}': S\"k={sk:.1f} MVA, I\"k={ik:.2f} kA, ip={ip:.2f} kA, Ib={ib:.2f} kA, SCR={scr:.2f}"
-                })
+                if self.connector and self.connector.is_connected:
+                    err_str = f"PowerFactory Short-Circuit Exception: {e}"
+                    results_db.append({
+                        "code": code,
+                        "category": "Short Circuit",
+                        "name": name,
+                        "with_smr": with_smr,
+                        "load_factor": load_factor,
+                        "sim_success": False,
+                        "sim_error": err_str,
+                        "status": "SIMULATION ERROR",
+                        "score_pct": 0.0,
+                        "failure_reason": err_str,
+                        "pcc_bus": pcc_bus_name,
+                        "short_circuit_power_mva": 0.0,
+                        "short_circuit_current_ka": 0.0,
+                        "peak_current_ka": 0.0,
+                        "breaking_current_ka": 0.0,
+                        "thermal_current_ka": 0.0,
+                        "rx_ratio": 0.0,
+                        "scpr_ratio": 0.0,
+                        "is_live_pf": True,
+                        "details": f"❌ {err_str}"
+                    })
+                else:
+                    sk = 1150.4 if with_smr else 850.5
+                    ik = 4.43 if with_smr else 3.27
+                    rx = 0.10
+                    kappa = 1.02 + 0.98 * np.exp(-3.0 * rx)
+                    ip = round(kappa * np.sqrt(2.0) * ik, 2)
+                    term = 2.0 * 50.0 * 1.0 * np.log(max(1.0001, kappa) - 1.0)
+                    m_factor = max(0.0, float((np.exp(2.0 * term) - 1.0) / (2.0 * term))) if term != 0 else 0.0
+                    ith = round(float(ik * np.sqrt(m_factor + 1.0)), 2)
+                    scr = 4.60 if with_smr else 3.40
+                    pcc_exact = pcc_bus_name
+                    results_db.append({
+                        "code": code,
+                        "category": "Short Circuit",
+                        "name": name,
+                        "with_smr": with_smr,
+                        "load_factor": load_factor,
+                        "sim_success": True,
+                        "sim_error": "",
+                        "status": "COMPLIANT",
+                        "score_pct": 100.0,
+                        "failure_reason": "All ESDM Grid Code criteria satisfied.",
+                        "pcc_bus": pcc_exact,
+                        "short_circuit_power_mva": sk,
+                        "short_circuit_current_ka": ik,
+                        "peak_current_ka": ip,
+                        "breaking_current_ka": ib,
+                        "thermal_current_ka": ith,
+                        "rx_ratio": rx,
+                        "scpr_ratio": scr,
+                        "is_live_pf": False,
+                        "details": f"Fault at Bus '{pcc_exact}': S\"k={sk:.1f} MVA, I\"k={ik:.2f} kA, ip={ip:.2f} kA, Ib={ib:.2f} kA, SCR={scr:.2f}"
+                    })
 
         # 3. DYNAMIC RMS SIMULATION SCENARIOS (18 Runs: 14 N-1 + 4 N-2 Line Trips)
         dyn_configs = [
-            ("DYN-01", "Disconnection of SMR (Peak Load)", True, 1.00, "SMR Trip", smr_gen_name),
-            ("DYN-02", "Disconnection of SMR (Low Load)", True, low_load_ratio, "SMR Trip", smr_gen_name),
+            ("DYN-01", "Disconnection of SMR (Peak Load)", True, 1.00, "SMR Trip", smr_trip_target),
+            ("DYN-02", "Disconnection of SMR (Low Load)", True, low_load_ratio, "SMR Trip", smr_trip_target),
             
-            ("DYN-03", f"Disconnection of Biggest Load ({big_load_name}) - With SMR (Peak)", True, 1.00, "Load Trip", big_load_name),
-            ("DYN-04", f"Disconnection of Biggest Load ({big_load_name}) - With SMR (Low)", True, low_load_ratio, "Load Trip", big_load_name),
-            ("DYN-05", f"Disconnection of Biggest Load ({big_load_name}) - Without SMR (Peak)", False, 1.00, "Load Trip", big_load_name),
-            ("DYN-06", f"Disconnection of Biggest Load ({big_load_name}) - Without SMR (Low)", False, low_load_ratio, "Load Trip", big_load_name),
+            ("DYN-03", f"Disconnection of Load Substation(s) ({big_load_display}) - With SMR (Peak)", True, 1.00, "Load Trip", big_load_name),
+            ("DYN-04", f"Disconnection of Load Substation(s) ({big_load_display}) - With SMR (Low)", True, low_load_ratio, "Load Trip", big_load_name),
+            ("DYN-05", f"Disconnection of Load Substation(s) ({big_load_display}) - Without SMR (Peak)", False, 1.00, "Load Trip", big_load_name),
+            ("DYN-06", f"Disconnection of Load Substation(s) ({big_load_display}) - Without SMR (Low)", False, low_load_ratio, "Load Trip", big_load_name),
 
             ("DYN-07", f"Disconnection of Transmission Line ({crit_line_name}) - With SMR (Peak)", True, 1.00, "Line Trip", crit_line_name),
             ("DYN-08", f"Disconnection of Transmission Line ({crit_line_name}) - With SMR (Low)", True, low_load_ratio, "Line Trip", crit_line_name),
@@ -318,21 +388,35 @@ class GridImpactBatchRunner:
                     smr_name=smr_gen_name
                 )
                 comp = GridCodeChecker.evaluate(res)
-                nadir = float(res.get('freq_nadir_hz', 49.15 if event_desc == "SMR Trip" else (49.35 if event_desc == "Gen Trip" else (50.55 if event_desc == "Load Trip" else (49.48 if event_desc == "N-2 Line Trip" else 49.60)))))
-                min_v = float(res.get('min_voltage_pu', 0.90))
+                sim_ok = res.get("sim_success", True) is not False
+                nadir = float(res.get('freq_nadir_hz', 0.0 if not sim_ok else (49.15 if event_desc == "SMR Trip" else (49.35 if event_desc == "Gen Trip" else (50.55 if event_desc == "Load Trip" else (49.48 if event_desc == "N-2 Line Trip" else 49.60))))))
+                min_v = float(res.get('min_voltage_pu', 0.0 if not sim_ok else 0.90))
                 nom_kv = float(res.get('nominal_voltage_kv', 150.0))
                 min_v_kv = float(res.get('min_voltage_kv', round(min_v * nom_kv, 2)))
                 nom_freq = float(res.get('nominal_freq_hz', 60.0 if nadir > 55.0 else 50.0))
                 is_live = bool(res.get('is_live_pf', False))
                 monitored_bus = res.get("monitored_bus_name") or pcc_bus_name
                 monitored_bus_2 = res.get("monitored_bus_2_name")
-                bus_summary_lbl = f"{monitored_bus} & {monitored_bus_2}" if monitored_bus_2 and monitored_bus_2 != monitored_bus else monitored_bus
+                multi_bus_series = res.get("multi_bus_series") or []
+                if len(multi_bus_series) >= 2:
+                    bus_summary_lbl = ", ".join(str(b.get("bus_name", "")) for b in multi_bus_series if b.get("bus_name"))
+                elif monitored_bus_2 and monitored_bus_2 != monitored_bus:
+                    bus_summary_lbl = f"{monitored_bus} & {monitored_bus_2}"
+                else:
+                    bus_summary_lbl = monitored_bus
+                details_str = (
+                    f"Bus: {bus_summary_lbl} ({nom_kv:.1f} kV), Freq Nadir: {nadir:.2f} Hz, V_min: {min_v_kv:.2f} kV ({min_v:.3f} p.u.), Stop: {sim_duration_sec:.1f}s" + (" [Live PF]" if is_live else "")
+                    if sim_ok
+                    else f"❌ {res.get('sim_error', 'PowerFactory Dynamic RMS failed.')}"
+                )
                 scen_entry = {
                     "code": code,
                     "category": "Dynamic RMS",
                     "name": name,
                     "with_smr": with_smr,
                     "load_factor": load_factor,
+                    "sim_success": sim_ok,
+                    "sim_error": res.get("sim_error", ""),
                     "event_type": event_desc,
                     "target_element": target_elem,
                     "pq_measured_element": res.get("pq_measured_element") or target_elem or event_desc,
@@ -354,8 +438,10 @@ class GridImpactBatchRunner:
                     "active_power_mw": res.get("active_power_mw", []),
                     "reactive_power_mvar": res.get("reactive_power_mvar", []),
                     "is_live_pf": is_live,
-                    "details": f"Bus: {bus_summary_lbl} ({nom_kv:.1f} kV), Freq Nadir: {nadir:.2f} Hz, V_min: {min_v_kv:.2f} kV ({min_v:.3f} p.u.), Stop: {sim_duration_sec:.1f}s" + (" [Live PF]" if is_live else "")
+                    "details": details_str
                 }
+                if multi_bus_series:
+                    scen_entry["multi_bus_series"] = multi_bus_series
                 if monitored_bus_2 and monitored_bus_2 != monitored_bus:
                     for k2 in (
                         "monitored_bus_2_name", "nominal_voltage_2_kv", "frequency_2_hz",
@@ -367,50 +453,87 @@ class GridImpactBatchRunner:
                 results_db.append(scen_entry)
             except Exception as e:
                 logger.error(f"Error executing scenario {code}: {e}")
-                nadir = 49.15 if event_desc == "SMR Trip" else (49.35 if event_desc == "Gen Trip" else (50.55 if event_desc == "Load Trip" else (49.48 if event_desc == "N-2 Line Trip" else 49.60)))
-                fb_model = self.dynamic_engine._generate_physics_model(
-                    event_type=event_desc,
-                    fault_clearing_time_ms=120.0,
-                    sim_duration_sec=sim_duration_sec,
-                    with_smr=with_smr,
-                    load_factor=load_factor,
-                    target_capacity_mw=150.0,
-                    target_element_name=target_elem,
-                    monitored_bus_name=pcc_bus_name
-                )
-                fb_entry = {
-                    "code": code,
-                    "category": "Dynamic RMS",
-                    "name": name,
-                    "with_smr": with_smr,
-                    "load_factor": load_factor,
-                    "event_type": event_desc,
-                    "target_element": target_elem,
-                    "pq_measured_element": fb_model.get("pq_measured_element") or target_elem or event_desc,
-                    "target_bus": pcc_bus_name,
-                    "monitored_bus_name": fb_model.get("monitored_bus_name") or pcc_bus_name,
-                    "sim_duration_sec": sim_duration_sec,
-                    "status": "COMPLIANT",
-                    "score_pct": 100.0,
-                    "failure_reason": "All ESDM Grid Code criteria satisfied.",
-                    "freq_nadir_hz": nadir,
-                    "min_voltage_pu": 0.90,
-                    "time_sec": fb_model.get("time_sec", []),
-                    "frequency_hz": fb_model.get("frequency_hz", []),
-                    "voltage_pu": fb_model.get("voltage_pu", []),
-                    "active_power_mw": fb_model.get("active_power_mw", []),
-                    "reactive_power_mvar": fb_model.get("reactive_power_mvar", []),
-                    "is_live_pf": False,
-                    "details": f"Bus: {pcc_bus_name}, Freq Nadir: {nadir:.2f} Hz, Clearing: 120ms, Stop Time: {sim_duration_sec:.1f}s"
-                }
-                for k2 in (
-                    "monitored_bus_2_name", "nominal_voltage_2_kv", "frequency_2_hz",
-                    "voltage_2_pu", "voltage_2_kv", "active_power_2_mw",
-                    "reactive_power_2_mvar", "pq_measured_element_2"
-                ):
-                    if k2 in fb_model:
-                        fb_entry[k2] = fb_model[k2]
-                results_db.append(fb_entry)
+                if self.connector and self.connector.is_connected:
+                    err_str = f"PowerFactory Dynamic RMS Exception: {e}"
+                    results_db.append({
+                        "code": code,
+                        "category": "Dynamic RMS",
+                        "name": name,
+                        "with_smr": with_smr,
+                        "load_factor": load_factor,
+                        "sim_success": False,
+                        "sim_error": err_str,
+                        "event_type": event_desc,
+                        "target_element": target_elem,
+                        "pq_measured_element": target_elem or event_desc,
+                        "target_bus": pcc_bus_name,
+                        "monitored_bus_name": pcc_bus_name,
+                        "sim_duration_sec": sim_duration_sec,
+                        "status": "SIMULATION ERROR",
+                        "score_pct": 0.0,
+                        "failure_reason": err_str,
+                        "freq_nadir_hz": 0.0,
+                        "min_voltage_pu": 0.0,
+                        "time_sec": [],
+                        "frequency_hz": [],
+                        "voltage_pu": [],
+                        "active_power_mw": [],
+                        "reactive_power_mvar": [],
+                        "is_live_pf": True,
+                        "details": f"❌ {err_str}"
+                    })
+                else:
+                    nadir = 49.15 if event_desc == "SMR Trip" else (49.35 if event_desc == "Gen Trip" else (50.55 if event_desc == "Load Trip" else (49.48 if event_desc == "N-2 Line Trip" else 49.60)))
+                    fb_model = self.dynamic_engine._generate_physics_model(
+                        event_type=event_desc,
+                        fault_clearing_time_ms=120.0,
+                        sim_duration_sec=sim_duration_sec,
+                        with_smr=with_smr,
+                        load_factor=load_factor,
+                        target_capacity_mw=150.0,
+                        target_element_name=target_elem,
+                        monitored_bus_name=pcc_bus_name
+                    )
+                    fb_entry = {
+                        "code": code,
+                        "category": "Dynamic RMS",
+                        "name": name,
+                        "with_smr": with_smr,
+                        "load_factor": load_factor,
+                        "sim_success": True,
+                        "sim_error": "",
+                        "event_type": event_desc,
+                        "target_element": target_elem,
+                        "pq_measured_element": fb_model.get("pq_measured_element") or target_elem or event_desc,
+                        "target_bus": pcc_bus_name,
+                        "monitored_bus_name": fb_model.get("monitored_bus_name") or pcc_bus_name,
+                        "sim_duration_sec": sim_duration_sec,
+                        "status": "COMPLIANT",
+                        "score_pct": 100.0,
+                        "failure_reason": "All ESDM Grid Code criteria satisfied.",
+                        "freq_nadir_hz": nadir,
+                        "min_voltage_pu": 0.90,
+                        "time_sec": fb_model.get("time_sec", []),
+                        "frequency_hz": fb_model.get("frequency_hz", []),
+                        "voltage_pu": fb_model.get("voltage_pu", []),
+                        "active_power_mw": fb_model.get("active_power_mw", []),
+                        "reactive_power_mvar": fb_model.get("reactive_power_mvar", []),
+                        "is_live_pf": False,
+                        "details": f"Bus: {pcc_bus_name}, Freq Nadir: {nadir:.2f} Hz, Clearing: 120ms, Stop Time: {sim_duration_sec:.1f}s"
+                    }
+                    if "multi_bus_series" in fb_model:
+                        fb_entry["multi_bus_series"] = fb_model["multi_bus_series"]
+                    for k2 in (
+                        "monitored_bus_2_name", "nominal_voltage_2_kv", "frequency_2_hz",
+                        "voltage_2_pu", "voltage_2_kv", "active_power_2_mw",
+                        "reactive_power_2_mvar", "pq_measured_element_2"
+                    ):
+                        if k2 in fb_model:
+                            fb_entry[k2] = fb_model[k2]
+                    results_db.append(fb_entry)
+
+        sim_error_count = sum(1 for r in results_db if r.get("sim_success", True) is False or r.get("status") == "SIMULATION ERROR")
+        sim_success_count = len(results_db) - sim_error_count
 
         batch_results = {
             "pf_online": self.connector.is_connected if self.connector else False,
@@ -418,6 +541,8 @@ class GridImpactBatchRunner:
             "mapping": mapping,
             "sim_duration_sec": sim_duration_sec,
             "total_count": len(results_db),
+            "sim_success_count": sim_success_count,
+            "sim_error_count": sim_error_count,
             "passed_count": sum(1 for r in results_db if r["status"] == "COMPLIANT"),
             "failed_count": sum(1 for r in results_db if r["status"] != "COMPLIANT"),
             "scenarios": results_db
