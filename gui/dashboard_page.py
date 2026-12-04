@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import html
 import os
 import re
 import textwrap
@@ -11,8 +12,8 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 import matplotlib.pyplot as plt
 import numpy as np
 
-from core.steady_state import SteadyStateEngine
-from core.dynamic_sim import DynamicSimEngine, find_transient_nadir
+from core.steady_state import SteadyStateEngine, is_smr_generator_name, find_best_named_object
+from core.dynamic_sim import DynamicSimEngine, find_transient_nadir, find_transient_peak
 from core.grid_code_rules import GridCodeChecker
 from core.batch_runner import GridImpactBatchRunner
 
@@ -162,7 +163,10 @@ class ScenarioDetailDialog(QDialog):
         t_name = self.sc.get("name", "Scenario Simulation")
         t_status = self.sc.get("status", "COMPLIANT")
         t_cat = self.sc.get("category", "Analysis")
-        is_peak = float(self.sc.get("load_factor", 1.0)) == 1.0
+        load_factor_val = float(self.sc.get("load_factor", 1.0) or 1.0)
+        is_peak = abs(load_factor_val - 1.0) < 1e-3
+        low_pct_lbl = round(load_factor_val * 100.0, 1)
+        load_desc_str = "Peak Load (100%)" if is_peak else f"Low Load ({low_pct_lbl:g}%)"
         with_smr = bool(self.sc.get("with_smr", True))
 
         lbl_header = QLabel(f"[{t_code}] {t_name}")
@@ -208,7 +212,7 @@ class ScenarioDetailDialog(QDialog):
                 if raw_line:
                     wrapped_err_lines.append(textwrap.fill(raw_line, width=68))
             wrapped_err = "\n".join(wrapped_err_lines) if wrapped_err_lines else err_detail
-            load_desc = "Peak Load (100%)" if is_peak else "Low Load (60%)"
+            load_desc = load_desc_str
             smr_desc = "With SMR Support" if with_smr else "Without SMR Support"
             pf_grid_text = (
                 f"Scenario Code / Name  = [{t_code}] {t_name}\n"
@@ -246,7 +250,8 @@ class ScenarioDetailDialog(QDialog):
             if ith <= 0.0:
                 eff_rx = rx if rx > 0.0 else 0.10
                 kappa = 1.02 + 0.98 * np.exp(-3.0 * eff_rx)
-                term = 2.0 * 50.0 * 1.0 * np.log(max(1.0001, kappa) - 1.0)
+                sc_nom_f = float(self.sc.get("nominal_freq_hz", 50.0) or 50.0)
+                term = 2.0 * sc_nom_f * 1.0 * np.log(max(1.0001, kappa) - 1.0)
                 m_factor = max(0.0, float((np.exp(2.0 * term) - 1.0) / (2.0 * term))) if term != 0 else 0.0
                 ith = float(ik * np.sqrt(m_factor + 1.0))
 
@@ -255,7 +260,7 @@ class ScenarioDetailDialog(QDialog):
             if phi_deg <= 0.0:
                 phi_deg = float(np.degrees(np.arctan(1.0 / rx))) if rx > 0.0 else 84.3
             stiffness = "STRONG GRID (SCR >= 3.0)" if scr >= 3.0 else "WEAK GRID (SCR < 3.0)"
-            load_desc = "Peak Load (100%)" if is_peak else "Low Load (60%)"
+            load_desc = load_desc_str
             smr_desc = "With SMR Support" if with_smr else "Without SMR Support"
 
             parent_results = getattr(self.parent(), "current_batch_results", None) or {}
@@ -290,33 +295,124 @@ class ScenarioDetailDialog(QDialog):
             layout_pf.addWidget(t_pf_title)
 
             event_type = self.sc.get("event_type", "SMR Trip")
-            nadir = float(self.sc.get("freq_nadir_hz", 49.15))
-            nom_freq = float(self.sc.get("nominal_freq_hz") or (60.0 if nadir > 55.0 else 50.0))
+            raw_nadir = self.sc.get("freq_nadir_hz")
+            raw_peak = self.sc.get("freq_max_hz")
+            f_series = self.sc.get("frequency_hz") or []
+            ref_probe = float(raw_nadir if raw_nadir is not None else (raw_peak if raw_peak is not None else 50.0))
+            nom_freq = float(self.sc.get("nominal_freq_hz") or (60.0 if ref_probe > 55.0 else 50.0))
+            if raw_peak is not None:
+                f_nadir_val = float(raw_nadir) if raw_nadir is not None else (float(min(f_series)) if f_series else nom_freq)
+                f_max_val = float(raw_peak)
+            elif f_series:
+                f_nadir_val = float(min(f_series))
+                f_max_val = float(max(f_series))
+            elif raw_nadir is not None:
+                legacy_f = float(raw_nadir)
+                f_nadir_val = min(nom_freq, legacy_f)
+                f_max_val = max(nom_freq, legacy_f)
+            else:
+                f_nadir_val = 49.15
+                f_max_val = nom_freq
+
             min_f_lim = round(0.98 * nom_freq, 2)
             max_f_lim = round(1.02 * nom_freq, 2)
-            dev = abs(nom_freq - nadir)
+            dev = max(abs(nom_freq - f_nadir_val), abs(f_max_val - nom_freq))
             rocof = dev / 0.15
-            load_desc = "Peak Load (100%)" if is_peak else "Low Load (60%)"
+            load_desc = load_desc_str
             smr_desc = "With SMR Support" if with_smr else "Without SMR Support"
 
             nom_kv = float(self.sc.get("nominal_voltage_kv", 150.0) or 150.0)
-            v_curve = self.sc.get("voltage_pu", [])
-            v_kv_curve = self.sc.get("voltage_kv", [])
-            if v_curve and len(v_curve) > 0:
-                vdip = float(min(v_curve))
-                vsettle = float(v_curve[-1])
+            t_arr = self.sc.get("time_sec") or []
+            clearing_s = float(self.sc.get("fault_clearing_time_ms", 120.0) or 120.0) / 1000.0
+
+            bus_v_sets = []
+            multi_s = self.sc.get("multi_bus_series") or []
+            if multi_s:
+                for b_ent in multi_s:
+                    bv_pu = b_ent.get("voltage_pu") or []
+                    b_nkv = float(b_ent.get("nominal_voltage_kv", nom_kv) or nom_kv)
+                    bv_kv = b_ent.get("voltage_kv") or [round(float(x) * b_nkv, 3) for x in bv_pu]
+                    if bv_pu:
+                        bus_v_sets.append((b_nkv, bv_pu, bv_kv))
+            else:
+                v_curve = self.sc.get("voltage_pu") or []
+                v_kv_curve = self.sc.get("voltage_kv") or [round(float(x) * nom_kv, 3) for x in v_curve]
+                if v_curve:
+                    bus_v_sets.append((nom_kv, v_curve, v_kv_curve))
+                v2_curve = self.sc.get("voltage_2_pu") or []
+                if v2_curve:
+                    nkv2 = float(self.sc.get("nominal_voltage_2_kv", nom_kv) or nom_kv)
+                    v2_kv_curve = self.sc.get("voltage_2_kv") or [round(float(x) * nkv2, 3) for x in v2_curve]
+                    bus_v_sets.append((nkv2, v2_curve, v2_kv_curve))
+
+            gt20_sets = [s for s in bus_v_sets if s[0] > 20.0]
+            eval_sets = gt20_sets if gt20_sets else bus_v_sets
+
+            if eval_sets:
+                vdip = None
+                vdip_kv = 0.0
+                vsettle_min = None
+                vsettle_max = None
+                vsettle_min_kv = 0.0
+                vsettle_max_kv = 0.0
+                for b_nkv, b_pu, b_kv in eval_sets:
+                    n_pts = len(b_pu)
+                    idx_min = int(np.argmin(b_pu))
+                    c_dip = float(b_pu[idx_min])
+                    c_dip_kv = float(b_kv[idx_min]) if len(b_kv) > idx_min else round(c_dip * b_nkv, 2)
+                    if vdip is None or c_dip < vdip:
+                        vdip = c_dip
+                        vdip_kv = c_dip_kv
+
+                    if t_arr and len(t_arr) == n_pts and float(t_arr[-1]) > 0.0:
+                        t_end = float(t_arr[-1])
+                        t_rec_start = min(1.0 + clearing_s + 1.5, t_end * 0.80)
+                        tail_idx = [i for i, tv in enumerate(t_arr) if float(tv) >= t_rec_start]
+                        if not tail_idx:
+                            tail_idx = list(range(max(0, int(n_pts * 0.80)), n_pts))
+                    else:
+                        tail_idx = list(range(max(0, int(n_pts * 0.80)), n_pts))
+
+                    if tail_idx:
+                        tail_pu = [float(b_pu[i]) for i in tail_idx]
+                        i_lo = tail_idx[int(np.argmin(tail_pu))]
+                        i_hi = tail_idx[int(np.argmax(tail_pu))]
+                        c_smin = float(b_pu[i_lo])
+                        c_smax = float(b_pu[i_hi])
+                        c_smin_kv = float(b_kv[i_lo]) if len(b_kv) > i_lo else round(c_smin * b_nkv, 2)
+                        c_smax_kv = float(b_kv[i_hi]) if len(b_kv) > i_hi else round(c_smax * b_nkv, 2)
+                        if vsettle_min is None or c_smin < vsettle_min:
+                            vsettle_min = c_smin
+                            vsettle_min_kv = c_smin_kv
+                        if vsettle_max is None or c_smax > vsettle_max:
+                            vsettle_max = c_smax
+                            vsettle_max_kv = c_smax_kv
+
+                if vsettle_min is None:
+                    vsettle_min = float(eval_sets[0][1][-1])
+                    vsettle_min_kv = round(vsettle_min * eval_sets[0][0], 2)
+                if vsettle_max is None:
+                    vsettle_max = vsettle_min
+                    vsettle_max_kv = vsettle_min_kv
+                # Display worst-case settled excursion (overvoltage if > 1.05, else min settled voltage)
+                if vsettle_max > 1.05 and vsettle_min >= 0.90:
+                    vsettle = vsettle_max
+                    vsettle_kv = vsettle_max_kv
+                else:
+                    vsettle = vsettle_min
+                    vsettle_kv = vsettle_min_kv
             else:
                 vdip = float(self.sc.get("min_voltage_pu", 0.15 if event_type == "SMR Trip" else 0.45))
                 vsettle = 0.96 if event_type == "SMR Trip" else 0.98
-
-            if v_kv_curve and len(v_kv_curve) > 0:
-                vdip_kv = float(min(v_kv_curve))
-                vsettle_kv = float(v_kv_curve[-1])
-            else:
+                vsettle_min = vsettle
+                vsettle_max = vsettle
                 vdip_kv = round(vdip * nom_kv, 2)
                 vsettle_kv = round(vsettle * nom_kv, 2)
 
             evt_timing_str = "Fault at t = 1.00s, Clearing: 120ms" if "line" in event_type.lower() else "Breaker Open at t = 1.00s"
+            freq_ok = (f_nadir_val >= min_f_lim) and (f_max_val <= max_f_lim)
+            volt_ok = (vsettle_min >= 0.90) and (vsettle_max <= 1.05)
+            dyn_ok = (t_status == "COMPLIANT") if t_status in ("COMPLIANT", "NON-COMPLIANT") else (freq_ok and volt_ok)
             pf_grid_text = (
                 f"Simulation Controller = RMS Transient Stability (ComSim / ComInc)\n"
                 f"Simulation Engine     = {'DIgSILENT PowerFactory Native API (Live)' if is_live else 'Analytical Dynamic Physics Engine'}\n"
@@ -324,13 +420,15 @@ class ScenarioDetailDialog(QDialog):
                 f"Operating Context     = {smr_desc}, {load_desc}\n"
                 f"----------------------------------------------------------------------\n"
                 f"Pre-Fault Nominal Frequency (f0)    = {nom_freq:6.2f} Hz\n"
-                f"Frequency Nadir / Peak (f_nadir)    = {nadir:6.2f} Hz\n"
+                f"Frequency Nadir (f_nadir, Min)      = {f_nadir_val:6.2f} Hz\n"
+                f"Frequency Peak  (f_max,   Max)      = {f_max_val:6.2f} Hz\n"
                 f"Max Frequency Deviation (delta_f)   = {dev:6.2f} Hz\n"
                 f"Initial Rate of Change (RoCoF)      = {rocof:6.2f} Hz/s\n"
                 f"PCC Transient Voltage Minimum (V_min)= {vdip_kv:6.2f} kV ({vdip:.3f} p.u.)\n"
                 f"Post-Fault Settled Voltage (V_final)= {vsettle_kv:6.2f} kV ({vsettle:.3f} p.u.)\n"
                 f"Frequency Limits Requirement (±2%)  = {min_f_lim:6.2f} Hz Min / {max_f_lim:6.2f} Hz Max\n"
-                f"Dynamic Stability Compliance        = {'PASSED' if min_f_lim <= nadir <= max_f_lim else 'FAILED'}"
+                f"Post-Fault Voltage Limits (>20 kV)  =   0.90 p.u. Min /   1.05 p.u. Max\n"
+                f"Dynamic Stability Compliance        = {'PASSED' if dyn_ok else 'FAILED'}"
             )
 
         else: # Load Flow
@@ -424,7 +522,7 @@ class ScenarioDetailDialog(QDialog):
 
         main_layout.addWidget(card_pf)
 
-        failure_msg = self.sc.get("failure_reason", "All ESDM Grid Code criteria satisfied.")
+        failure_msg = html.escape(str(self.sc.get("failure_reason", "All ESDM Grid Code criteria satisfied.")))
         lbl_diag = QLabel(f"<b>ESDM No. 20/2020 Compliance Rationale:</b> {failure_msg}")
         lbl_diag.setWordWrap(True)
         lbl_diag.setFont(QFont("Segoe UI", 9.5))
@@ -664,7 +762,7 @@ class DashboardPage(QScrollArea):
         self.current_batch_results = batch_res
         self.batch_res = batch_res
         self.scenarios_db = batch_res.get("scenarios", [])
-        targets = batch_res.get("target_grid_elements", {})
+        targets = batch_res.get("mapping") or batch_res.get("target_grid_elements") or {}
 
         try:
             # Status Banner
@@ -752,10 +850,11 @@ class DashboardPage(QScrollArea):
             t_exec.setStyleSheet("color: #38BDF8; font-weight: bold; font-size: 13px;" if self.is_dark else "color: #0284C7; font-weight: bold; font-size: 13px;")
             e_layout.addWidget(t_exec)
 
+            proj_esc = html.escape(str(batch_res.get('project_name', 'Active Grid Project')))
             exec_text = (
-                f"The {batch_res['total_count']}-Scenario Grid Impact Assessment for model <b>{batch_res['project_name']}</b> evaluated a total of "
-                f"<b>{batch_res['total_count']} scenarios</b> across Load Flow, Short Circuit, and RMS Dynamic Stability (N-1 & N-2). "
-                f"Overall compliance score is <b>{((batch_res['passed_count']/batch_res['total_count'])*100):.1f}%</b> "
+                f"The {batch_res['total_count']}-Scenario Grid Impact Assessment for model <b>{proj_esc}</b> evaluated a total of "
+                f"<b>{batch_res['total_count']} scenarios</b> across Load Flow, Short Circuit, and RMS Dynamic Stability (N-1 &amp; N-2). "
+                f"Overall compliance score is <b>{((batch_res['passed_count']/max(1, int(batch_res['total_count'])))*100):.1f}%</b> "
                 f"({batch_res['passed_count']} Passed, {batch_res['failed_count']} Failed) under Indonesian Grid Code (<b>ESDM No. 20/2020</b>)."
             )
             lbl_exec_desc = QLabel(exec_text)
@@ -779,7 +878,10 @@ class DashboardPage(QScrollArea):
                 w_layout.addWidget(lbl_warn_heading)
 
                 for fs in failed_scenarios:
-                    lbl_reason = QLabel(f"• 🔴 <b>[{fs['code']}] {fs['name']}:</b> {fs['failure_reason']}")
+                    fs_code_esc = html.escape(str(fs.get('code', '')))
+                    fs_name_esc = html.escape(str(fs.get('name', '')))
+                    fs_reason_esc = html.escape(str(fs.get('failure_reason', '')))
+                    lbl_reason = QLabel(f"• 🔴 <b>[{fs_code_esc}] {fs_name_esc}:</b> {fs_reason_esc}")
                     lbl_reason.setWordWrap(True)
                     lbl_reason.setStyleSheet("color: #FCA5A5; font-size: 11px; font-weight: 600;" if self.is_dark else "color: #991B1B; font-size: 11px; font-weight: 600;")
                     w_layout.addWidget(lbl_reason)
@@ -940,15 +1042,15 @@ class DashboardPage(QScrollArea):
                 ax.tick_params(colors=txt_col, labelsize=7)
 
             # Min Voltage Chart
-            colors_min = ["#38A169" if v >= 0.95 else "#E53E3E" for v in min_v_list]
+            colors_min = ["#38A169" if v >= 0.90 else "#E53E3E" for v in min_v_list]
             ax_v_min.bar(x_sum, min_v_list, width=0.4, color=colors_min)
             ax_v_min.set_xticks(x_sum)
             ax_v_min.set_xticklabels(labels_summary, color=txt_col, fontsize=6.5)
-            ax_v_min.set_title("Min Bus Voltage (p.u.)", color=txt_col, fontsize=8, fontweight="bold")
+            ax_v_min.set_title("Min Bus Voltage (>20 kV, p.u.)", color=txt_col, fontsize=8, fontweight="bold")
             ax_v_min.set_xlabel("Scenario", color=txt_col, fontsize=7)
             ax_v_min.set_ylabel("Voltage (p.u.)", color=txt_col, fontsize=7)
-            ax_v_min.axhline(0.95, color="#E53E3E", linestyle="--", label="Min Limit (0.95)")
-            ax_v_min.set_ylim([0.90, 1.06])
+            ax_v_min.axhline(0.90, color="#E53E3E", linestyle="--", label="Min Limit (0.90)")
+            ax_v_min.set_ylim([0.85, 1.06])
             ax_v_min.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=6)
 
             # Max Voltage Chart
@@ -956,7 +1058,7 @@ class DashboardPage(QScrollArea):
             ax_v_max.bar(x_sum, max_v_list, width=0.4, color=colors_max)
             ax_v_max.set_xticks(x_sum)
             ax_v_max.set_xticklabels(labels_summary, color=txt_col, fontsize=6.5)
-            ax_v_max.set_title("Max Bus Voltage (p.u.)", color=txt_col, fontsize=8, fontweight="bold")
+            ax_v_max.set_title("Max Bus Voltage (>20 kV, p.u.)", color=txt_col, fontsize=8, fontweight="bold")
             ax_v_max.set_xlabel("Scenario", color=txt_col, fontsize=7)
             ax_v_max.set_ylabel("Voltage (p.u.)", color=txt_col, fontsize=7)
             ax_v_max.axhline(1.05, color="#DD6B20", linestyle="--", label="Max Limit (1.05)")
@@ -1092,16 +1194,16 @@ class DashboardPage(QScrollArea):
                         pass
 
                 def is_hv_bus(b_name: str) -> bool:
-                    # 1. Check explicit nominal voltage if recorded
+                    # 1. Check explicit nominal voltage if recorded (HV > 100 kV)
                     if b_name in lf_nominal_kv:
-                        return float(lf_nominal_kv[b_name]) >= 100.0
+                        return float(lf_nominal_kv[b_name]) > 100.0
                     # 2. Check actual kV voltage if recorded
                     if b_name in lf_voltages_kv:
-                        return float(lf_voltages_kv[b_name]) >= 85.0
+                        return float(lf_voltages_kv[b_name]) > 85.0
                     # 3. Check explicit kV tag in bus label e.g. "(20kV)" or "(150kV)"
                     m_kv = re.search(r"\((\d+(?:\.\d+)?)\s*kv\)", b_name.lower())
                     if m_kv:
-                        return float(m_kv.group(1)) >= 100.0
+                        return float(m_kv.group(1)) > 100.0
                     # 4. If live connector knows the HV buses for the active project, enforce it
                     if hv_allowed_set and b_name.strip().lower() not in hv_allowed_set:
                         # Only filter if at least some buses in lf_voltages match hv_allowed_set
@@ -1136,13 +1238,14 @@ class DashboardPage(QScrollArea):
                 n_buses = len(disp_buses)
                 x_b = np.arange(n_buses)
 
-                # Bus Active & Reactive Powers (P & Q) for ALL HV buses (>= 100 kV) with active load/gen
+                # Bus Active & Reactive Powers (P & Q) for ALL HV buses (> 100 kV) with active load/gen
                 def get_bus_pq(b_name: str):
                     if b_name in lf_bus_powers:
                         return float(lf_bus_powers[b_name].get("p_mw", 0.0)), float(lf_bus_powers[b_name].get("q_mvar", 0.0))
-                    for k, v in lf_bus_powers.items():
-                        if k.lower() == b_name.lower() or k.lower() in b_name.lower() or b_name.lower() in k.lower():
-                            return float(v.get("p_mw", 0.0)), float(v.get("q_mvar", 0.0))
+                    matched_k = find_best_named_object(list(lf_bus_powers.keys()), b_name, lambda k: k)
+                    if matched_k is not None:
+                        v = lf_bus_powers[matched_k]
+                        return float(v.get("p_mw", 0.0)), float(v.get("q_mvar", 0.0))
                     return 0.0, 0.0
 
                 pq_buses = []
@@ -1186,10 +1289,7 @@ class DashboardPage(QScrollArea):
                 ).strip().lower()
 
                 def is_smr_unit(g_name: str) -> bool:
-                    g_low = g_name.strip().lower()
-                    if mapped_smr and (g_low == mapped_smr or mapped_smr in g_low or g_low in mapped_smr):
-                        return True
-                    return "smr" in g_low or "thorcon" in g_low or "pltn" in g_low
+                    return is_smr_generator_name(g_name, mapped_smr or None)
 
                 if lf_generators:
                     gens = list(lf_generators.keys())
@@ -1222,9 +1322,10 @@ class DashboardPage(QScrollArea):
 
                 # Bus Voltage Profile (in kV if bus_voltages_kv is available, else p.u.)
                 lf_voltages_kv = target_sc.get("bus_voltages_kv", {})
+                v_bar_colors = ["#38A169" if (0.90 <= pv <= 1.05) else "#E53E3E" for pv in disp_v_vals]
                 if lf_voltages_kv and all(b in lf_voltages_kv for b in disp_buses):
                     disp_v_kv = [float(lf_voltages_kv[b]) for b in disp_buses]
-                    bars_v = ax_v.bar(x_b, disp_v_kv, width=0.5, color="#38A169", label="Voltage (kV)")
+                    bars_v = ax_v.bar(x_b, disp_v_kv, width=0.5, color=v_bar_colors, label="Voltage (kV)")
                     ax_v.set_xticks(x_b)
                     ax_v.set_xticklabels(disp_buses, rotation=30, ha="right", color=txt_col, fontsize=b_font)
                     ax_v.set_title(f"HV Bus Voltage Profile (kV) — [{target_sc.get('code')}] ({n_buses} HV Buses ≥ 100 kV)", color=txt_col, fontsize=9, fontweight="bold")
@@ -1238,13 +1339,13 @@ class DashboardPage(QScrollArea):
                             ha="center", va="bottom", color=txt_col, fontsize=5.2 if n_buses > 20 else 5.8
                         )
                 else:
-                    ax_v.bar(x_b, disp_v_vals, width=0.5, color="#38A169", label="Voltage (p.u.)")
+                    ax_v.bar(x_b, disp_v_vals, width=0.5, color=v_bar_colors, label="Voltage (p.u.)")
                     ax_v.set_xticks(x_b)
                     ax_v.set_xticklabels(disp_buses, rotation=30, ha="right", color=txt_col, fontsize=b_font)
                     ax_v.set_title(f"HV Bus Voltage Profile (p.u.) — [{target_sc.get('code')}] ({n_buses} HV Buses ≥ 100 kV)", color=txt_col, fontsize=9, fontweight="bold")
                     ax_v.set_xlabel("HV Bus", color=txt_col, fontsize=7.5)
                     ax_v.set_ylabel("Voltage (p.u.)", color=txt_col, fontsize=7.5)
-                    ax_v.axhline(0.95, color="orange", linestyle="--")
+                    ax_v.axhline(0.90, color="orange", linestyle="--")
                     ax_v.axhline(1.05, color="orange", linestyle="--")
 
                 # Bus P & Q
@@ -1443,13 +1544,19 @@ class DashboardPage(QScrollArea):
                 t_np = np.linspace(0, sim_dur, 300)
                 m1_s = (t_np >= 1.0) & (t_np <= 1.15)
                 r1_s = (t_np > 1.15) & (t_np <= 3.5)
-                nadir_val = float(sc_dict.get("freq_nadir_hz", nom_f + default_drop if is_rise else nom_f - default_drop))
                 f_np = np.ones_like(t_np) * nom_f
                 if is_rise:
-                    diff_s = nadir_val - nom_f
+                    if sc_dict.get("freq_max_hz") is not None:
+                        peak_val = float(sc_dict["freq_max_hz"])
+                    elif sc_dict.get("freq_nadir_hz") is not None and float(sc_dict["freq_nadir_hz"]) > nom_f:
+                        peak_val = float(sc_dict["freq_nadir_hz"])
+                    else:
+                        peak_val = nom_f + default_drop
+                    diff_s = peak_val - nom_f
                     f_np[m1_s] = nom_f + diff_s * np.sin(np.pi * (t_np[m1_s] - 1.0) / 0.15)
-                    f_np[r1_s] = nadir_val - diff_s * (1.0 - np.exp(-2.0 * (t_np[r1_s] - 1.15)))
+                    f_np[r1_s] = peak_val - diff_s * (1.0 - np.exp(-2.0 * (t_np[r1_s] - 1.15)))
                 else:
+                    nadir_val = float(sc_dict.get("freq_nadir_hz", nom_f - default_drop))
                     drop_s = nom_f - nadir_val
                     f_np[m1_s] = nom_f - drop_s * np.sin(np.pi * (t_np[m1_s] - 1.0) / 0.15)
                     f_np[r1_s] = nadir_val + drop_s * (1.0 - np.exp(-2.5 * (t_np[r1_s] - 1.15)))
@@ -1498,9 +1605,6 @@ class DashboardPage(QScrollArea):
             lbl_load_leg = f"3. Load Trip ({load_label_name})" + (" [SIM ERROR]" if len(t_load) == 0 else "")
             lbl_line_leg = f"4. N-1 Line ({line_label_name})" + (" [SIM ERROR]" if len(t_line) == 0 else "")
 
-            ref_nom_f = nf_smr if nf_smr > 0 else 50.0
-            ref_min_f = round(0.98 * ref_nom_f, 2)
-
             ax_ov_f.plot(t_smr, f_smr, color="#E53E3E", linewidth=1.6, label=lbl_smr_leg)
             ax_ov_f.plot(t_gen, f_gen, color="#DD6B20", linewidth=1.4, linestyle="--", label=lbl_gen_leg)
             ax_ov_f.plot(t_load, f_load, color="#3182CE", linewidth=1.4, linestyle="-.", label=lbl_load_leg)
@@ -1521,8 +1625,12 @@ class DashboardPage(QScrollArea):
             ax_ov_q.plot(t_load, q_load, color="#3182CE", linewidth=1.4, linestyle="-.", label=lbl_load_leg)
             ax_ov_q.plot(t_line, q_line, color="#805AD5", linewidth=1.4, linestyle=":", label=lbl_line_leg)
 
-            nkv_set = {round(nkv_smr, 1), round(nkv_gen, 1), round(nkv_load, 1), round(nkv_line, 1)}
+            nkv_set = set()
+            for t_arr_chk, nkv_chk in ((t_smr, nkv_smr), (t_gen, nkv_gen), (t_load, nkv_load), (t_line, nkv_line)):
+                if len(t_arr_chk) > 0 and nkv_chk > 0:
+                    nkv_set.add(round(nkv_chk, 1))
             t_n2 = np.array([], dtype=float)
+            nf_n2 = 0.0
 
             if n2_line_sc is not None:
                 t_n2, f_n2, v_kv_n2, v_pu_n2, nf_n2, nkv_n2, p_n2, q_n2, _ = get_curve_data(n2_line_sc, 0.52)
@@ -1542,11 +1650,32 @@ class DashboardPage(QScrollArea):
 
                 n2_elem_lbl = n2_line_sc.get("target_element") or f"{line_label_name} & {line_2_label_name}"
                 lbl_n2_leg = f"5. N-2 Lines ({n2_elem_lbl})" + (" [SIM ERROR]" if len(t_n2) == 0 else "")
-                nkv_set.add(round(nkv_n2, 1))
+                if len(t_n2) > 0 and nkv_n2 > 0:
+                    nkv_set.add(round(nkv_n2, 1))
                 ax_ov_f.plot(t_n2, f_n2, color="#10B981", linewidth=1.6, linestyle="-", label=lbl_n2_leg)
                 ax_ov_v.plot(t_n2, v_kv_n2, color="#10B981", linewidth=1.6, linestyle="-", label=lbl_n2_leg)
                 ax_ov_p.plot(t_n2, p_n2, color="#10B981", linewidth=1.6, linestyle="-", label=lbl_n2_leg)
                 ax_ov_q.plot(t_n2, q_n2, color="#10B981", linewidth=1.6, linestyle="-", label=lbl_n2_leg)
+
+            ref_nom_f = next(
+                (
+                    nf_c
+                    for t_c, nf_c in (
+                        (t_smr, nf_smr),
+                        (t_gen, nf_gen),
+                        (t_load, nf_load),
+                        (t_line, nf_line),
+                        (t_n2, nf_n2),
+                    )
+                    if len(t_c) > 0 and nf_c > 0
+                ),
+                next(
+                    (nf_c for nf_c in (nf_smr, nf_gen, nf_load, nf_line, nf_n2) if nf_c > 0),
+                    50.0,
+                ),
+            )
+            ref_min_f = round(0.98 * ref_nom_f, 2)
+            ref_max_f = round(1.02 * ref_nom_f, 2)
 
             if max(len(t_smr), len(t_gen), len(t_load), len(t_line), len(t_n2)) == 0:
                 ov_err = smr_trip_sc.get("sim_error") or smr_trip_sc.get("failure_reason") or "PowerFactory simulation failed."
@@ -1559,15 +1688,18 @@ class DashboardPage(QScrollArea):
                     )
 
             ax_ov_f.axhline(ref_nom_f, color="gray", linestyle="--", alpha=0.5, label=f"{ref_nom_f:.1f} Hz Nominal")
-            ax_ov_f.axhline(ref_min_f, color="red", linestyle=":", label=f"{ref_min_f:.2f} Hz Min Limit")
+            ax_ov_f.axhline(ref_min_f, color="red", linestyle=":", label=f"{ref_min_f:.2f} Hz Min Limit (-2%)")
+            ax_ov_f.axhline(ref_max_f, color="#F59E0B", linestyle=":", alpha=0.85, label=f"{ref_max_f:.2f} Hz Max Limit (+2%)")
             ax_ov_f.set_xlabel("Time (s)", color=txt_col, fontsize=7)
             ax_ov_f.set_ylabel("Frequency (Hz)", color=txt_col, fontsize=7)
             ax_ov_f.set_title("Frequency f(t) [Hz] — Overlay", color=txt_col, fontsize=8, fontweight="bold")
             ax_ov_f.legend(facecolor=card_bg, edgecolor="none", labelcolor=txt_col, fontsize=5.8)
 
             if len(nkv_set) == 1:
-                ax_ov_v.axhline(nkv_smr, color="gray", linestyle="--", alpha=0.5, label=f"{nkv_smr:.1f} kV Nominal (1.0 p.u.)")
-                ax_ov_v.axhline(0.90 * nkv_smr, color="orange", linestyle=":", label=f"{0.90*nkv_smr:.1f} kV Limit (0.90 p.u.)")
+                ov_ref_kv = next(iter(nkv_set))
+                ax_ov_v.axhline(ov_ref_kv, color="gray", linestyle="--", alpha=0.5, label=f"{ov_ref_kv:.1f} kV Nominal (1.0 p.u.)")
+                ax_ov_v.axhline(0.90 * ov_ref_kv, color="orange", linestyle=":", label=f"{0.90*ov_ref_kv:.1f} kV Min (0.90 p.u.)")
+                ax_ov_v.axhline(1.05 * ov_ref_kv, color="#E53E3E", linestyle=":", alpha=0.75, label=f"{1.05*ov_ref_kv:.1f} kV Max (1.05 p.u.)")
             ax_ov_v.set_xlabel("Time (s)", color=txt_col, fontsize=7)
             ax_ov_v.set_ylabel("Voltage (kV)", color=txt_col, fontsize=7)
             ax_ov_v.set_title("Voltage V(t) [kV] — Overlay", color=txt_col, fontsize=8, fontweight="bold")
@@ -1784,6 +1916,7 @@ class DashboardPage(QScrollArea):
                 event_type = sc_target.get("event_type", "SMR Trip")
                 status = sc_target.get("status", "COMPLIANT")
                 nadir = float(sc_target.get("freq_nadir_hz", 49.15))
+                f_peak_default = float(sc_target.get("freq_max_hz", max(50.0, nadir)))
 
                 is_load_trip = "load" in event_type.lower()
                 def_drop = 0.85 if "smr" in event_type.lower() else (0.65 if "gen" in event_type.lower() else (0.55 if is_load_trip else (0.52 if "n-2" in event_type.lower() else 0.40)))
@@ -1940,6 +2073,7 @@ class DashboardPage(QScrollArea):
 
                         # 1. Frequency f(t)
                         t_nadir_best, actual_nadir_best = 1.15, None
+                        t_peak_best, actual_peak_best = 1.15, None
                         for idx_s, s in enumerate(custom_series):
                             col_s = multi_palette[idx_s % len(multi_palette)] if len(custom_series) > 1 else curve_col
                             ls_s = multi_styles[idx_s % len(multi_styles)]
@@ -1947,17 +2081,28 @@ class DashboardPage(QScrollArea):
                             if len(sf) == len(t):
                                 ax_df.plot(t, sf, color=col_s, linewidth=1.9, linestyle=ls_s, label=s["f_label"])
                                 _, s_tn, s_fn = find_transient_nadir(t, sf, event_type=event_type, fault_clearing_time_ms=fc_ms)
-                                if actual_nadir_best is None or (is_load_trip and s_fn > actual_nadir_best) or (not is_load_trip and s_fn < actual_nadir_best):
+                                _, s_tp, s_fp = find_transient_peak(t, sf, event_type=event_type, fault_clearing_time_ms=fc_ms)
+                                if actual_nadir_best is None or s_fn < actual_nadir_best:
                                     actual_nadir_best = s_fn
                                     t_nadir_best = s_tn
+                                if actual_peak_best is None or s_fp > actual_peak_best:
+                                    actual_peak_best = s_fp
+                                    t_peak_best = s_tp
                         if actual_nadir_best is None:
                             actual_nadir_best = nadir
+                        if actual_peak_best is None:
+                            actual_peak_best = f_peak_default
                         ax_df.axhline(nom_f, color="gray", linestyle="--", alpha=0.6, label=f"{nom_f:.1f} Hz Nominal")
+                        ax_df.axhline(min_f_limit, color="red", linestyle=":", label=f"{min_f_limit:.2f} Hz Min Limit (-2%)")
+                        ax_df.axhline(max_f_limit, color="#F59E0B", linestyle=":", alpha=0.85, label=f"{max_f_limit:.2f} Hz Max Limit (+2%)")
                         if is_load_trip:
-                            ax_df.axhline(max_f_limit, color="red", linestyle=":", label=f"{max_f_limit:.2f} Hz Limit (+2%)")
+                            ax_df.plot([t_peak_best], [actual_peak_best], 'o', color="#F59E0B", markersize=6, label=f"Peak: {actual_peak_best:.2f} Hz")
+                            if actual_nadir_best < min_f_limit:
+                                ax_df.plot([t_nadir_best], [actual_nadir_best], 'ro', markersize=6, label=f"Nadir: {actual_nadir_best:.2f} Hz")
                         else:
-                            ax_df.axhline(min_f_limit, color="red", linestyle=":", label=f"{min_f_limit:.2f} Hz Limit (-2%)")
-                        ax_df.plot([t_nadir_best], [actual_nadir_best], 'ro', markersize=6, label=f"Nadir/Peak: {actual_nadir_best:.2f} Hz")
+                            ax_df.plot([t_nadir_best], [actual_nadir_best], 'ro', markersize=6, label=f"Nadir: {actual_nadir_best:.2f} Hz")
+                            if actual_peak_best > max_f_limit:
+                                ax_df.plot([t_peak_best], [actual_peak_best], 'o', color="#F59E0B", markersize=6, label=f"Peak: {actual_peak_best:.2f} Hz")
                         ax_df.set_xlabel("Time (s)", color=txt_col, fontsize=7.5)
                         ax_df.set_ylabel("Frequency (Hz)", color=txt_col, fontsize=7.5)
                         ax_df.set_title(f"[{sc_code}] Frequency f(t) — {sel_title_str}", color=txt_col, fontsize=8.5, fontweight="bold")
@@ -1983,7 +2128,8 @@ class DashboardPage(QScrollArea):
                         if v_min_pu_best > 100.0:
                             v_min_pu_best = 1.0
                         ax_dv.axhline(ref_nom_kv, color="gray", linestyle="--", alpha=0.6, label=f"{ref_nom_kv:.1f} kV Nominal")
-                        ax_dv.axhline(0.90 * ref_nom_kv, color="orange", linestyle=":", label=f"{0.90*ref_nom_kv:.1f} kV Limit (0.90 p.u.)")
+                        ax_dv.axhline(0.90 * ref_nom_kv, color="orange", linestyle=":", label=f"{0.90*ref_nom_kv:.1f} kV Min (0.90 p.u.)")
+                        ax_dv.axhline(1.05 * ref_nom_kv, color="#E53E3E", linestyle=":", alpha=0.75, label=f"{1.05*ref_nom_kv:.1f} kV Max (1.05 p.u.)")
                         ax_dv.plot([t_vmin_best], [v_min_kv_best], 'o', color="#F59E0B", markersize=5, label=f"V_min: {v_min_kv_best:.2f} kV ({v_min_pu_best:.3f} p.u.)")
                         ax_dv.set_xlabel("Time (s)", color=txt_col, fontsize=7.5)
                         ax_dv.set_ylabel("Voltage (kV)", color=txt_col, fontsize=7.5)
@@ -2028,14 +2174,18 @@ class DashboardPage(QScrollArea):
                 else:
                     title_bus_str = bus_name
 
-                # 1. Frequency f(t) in Hz (Option B: First real post-disturbance transient turning point)
+                # 1. Frequency f(t) in Hz (Downward Nadir & Upward Peak post-disturbance turning points)
                 fc_ms = float(sc_target.get("fault_clearing_time_ms", 120.0) or 120.0)
                 if len(f_curve) > 0:
-                    nadir_idx, t_nadir, actual_nadir = find_transient_nadir(
+                    _, t_nadir, actual_nadir = find_transient_nadir(
+                        t, f_curve, event_type=event_type, fault_clearing_time_ms=fc_ms
+                    )
+                    _, t_peak, actual_peak = find_transient_peak(
                         t, f_curve, event_type=event_type, fault_clearing_time_ms=fc_ms
                     )
                 else:
-                    nadir_idx, t_nadir, actual_nadir = 0, 1.15, nadir
+                    t_nadir, actual_nadir = 1.15, nadir
+                    t_peak, actual_peak = 1.15, f_peak_default
                 min_f_limit = round(0.98 * nom_f, 2)
                 max_f_limit = round(1.02 * nom_f, 2)
 
@@ -2049,9 +2199,15 @@ class DashboardPage(QScrollArea):
                         _, mb_t_nadir, mb_f_nadir = find_transient_nadir(
                             t, mb_f, event_type=event_type, fault_clearing_time_ms=fc_ms
                         )
-                        if (is_load_trip and mb_f_nadir > actual_nadir) or (not is_load_trip and mb_f_nadir < actual_nadir):
+                        _, mb_t_peak, mb_f_peak = find_transient_peak(
+                            t, mb_f, event_type=event_type, fault_clearing_time_ms=fc_ms
+                        )
+                        if mb_f_nadir < actual_nadir:
                             actual_nadir = mb_f_nadir
                             t_nadir = mb_t_nadir
+                        if mb_f_peak > actual_peak:
+                            actual_peak = mb_f_peak
+                            t_peak = mb_t_peak
                 else:
                     ax_df.plot(t, f_curve, color=curve_col, linewidth=2.0, label=f"f(t) at {bus_name}")
                     if has_bus_2:
@@ -2060,16 +2216,27 @@ class DashboardPage(QScrollArea):
                         _, t2_nadir, f2_nadir = find_transient_nadir(
                             t, f2_curve, event_type=event_type, fault_clearing_time_ms=fc_ms
                         )
+                        _, t2_peak, f2_peak = find_transient_peak(
+                            t, f2_curve, event_type=event_type, fault_clearing_time_ms=fc_ms
+                        )
                         if f2_nadir < actual_nadir:
                             actual_nadir = f2_nadir
                             t_nadir = t2_nadir
+                        if f2_peak > actual_peak:
+                            actual_peak = f2_peak
+                            t_peak = t2_peak
 
                 ax_df.axhline(nom_f, color="gray", linestyle="--", alpha=0.6, label=f"{nom_f:.1f} Hz Nominal")
+                ax_df.axhline(min_f_limit, color="red", linestyle=":", label=f"{min_f_limit:.2f} Hz Min Limit (-2%)")
+                ax_df.axhline(max_f_limit, color="#F59E0B", linestyle=":", alpha=0.85, label=f"{max_f_limit:.2f} Hz Max Limit (+2%)")
                 if is_load_trip:
-                    ax_df.axhline(max_f_limit, color="red", linestyle=":", label=f"{max_f_limit:.2f} Hz Limit (+2%)")
+                    ax_df.plot([t_peak], [actual_peak], 'o', color="#F59E0B", markersize=6, label=f"Peak: {actual_peak:.2f} Hz")
+                    if actual_nadir < min_f_limit:
+                        ax_df.plot([t_nadir], [actual_nadir], 'ro', markersize=6, label=f"Nadir: {actual_nadir:.2f} Hz")
                 else:
-                    ax_df.axhline(min_f_limit, color="red", linestyle=":", label=f"{min_f_limit:.2f} Hz Limit (-2%)")
-                ax_df.plot([t_nadir], [actual_nadir], 'ro', markersize=6, label=f"Nadir/Peak: {actual_nadir:.2f} Hz")
+                    ax_df.plot([t_nadir], [actual_nadir], 'ro', markersize=6, label=f"Nadir: {actual_nadir:.2f} Hz")
+                    if actual_peak > max_f_limit:
+                        ax_df.plot([t_peak], [actual_peak], 'o', color="#F59E0B", markersize=6, label=f"Peak: {actual_peak:.2f} Hz")
                 ax_df.set_xlabel("Time (s)", color=txt_col, fontsize=7.5)
                 ax_df.set_ylabel("Frequency (Hz)", color=txt_col, fontsize=7.5)
                 ax_df.set_title(f"[{sc_code}] Frequency f(t) — {title_bus_str}", color=txt_col, fontsize=8.5, fontweight="bold")
@@ -2111,7 +2278,8 @@ class DashboardPage(QScrollArea):
                             t_vmin = float(t[v2_min_idx])
 
                 ax_dv.axhline(nom_kv, color="gray", linestyle="--", alpha=0.6, label=f"{nom_kv:.1f} kV Nominal")
-                ax_dv.axhline(0.90 * nom_kv, color="orange", linestyle=":", label=f"{0.90*nom_kv:.1f} kV Limit (0.90 p.u.)")
+                ax_dv.axhline(0.90 * nom_kv, color="orange", linestyle=":", label=f"{0.90*nom_kv:.1f} kV Min (0.90 p.u.)")
+                ax_dv.axhline(1.05 * nom_kv, color="#E53E3E", linestyle=":", alpha=0.75, label=f"{1.05*nom_kv:.1f} kV Max (1.05 p.u.)")
                 ax_dv.plot([t_vmin], [v_min_kv], 'o', color="#F59E0B", markersize=5, label=f"V_min: {v_min_kv:.2f} kV ({v_min_pu:.3f} p.u.)")
                 ax_dv.set_xlabel("Time (s)", color=txt_col, fontsize=7.5)
                 ax_dv.set_ylabel("Voltage (kV)", color=txt_col, fontsize=7.5)

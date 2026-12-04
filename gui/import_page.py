@@ -127,7 +127,7 @@ class ImportPage(QScrollArea):
         pfd_layout.addLayout(pfd_input_box)
         layout.addWidget(self.card_pfd)
 
-        # SMR Template Injection Card (Built-in PLTN_SMR_50MW.dz, Multi-Unit / Multi-Bus)
+        # SMR Template Injection Card (Built-in SMR_v5.dz, Multi-Unit / Multi-Bus)
         self.card_smr = QFrame()
         smr_layout = QVBoxLayout(self.card_smr)
         smr_layout.setSpacing(10)
@@ -236,8 +236,14 @@ class ImportPage(QScrollArea):
     def notify_main_window_of_project_change(self):
         main_win = self.window()
         if hasattr(main_win, "scenario_page"):
+            main_win.scenario_page.latest_batch_results = None
+            main_win.scenario_page.progress_bar.setValue(0)
+            main_win.scenario_page.lbl_status_log.setText("Status: Ready to execute 26 scenarios.")
             main_win.scenario_page.elements_loaded = False
             main_win.scenario_page.refresh_element_mapping()
+        if hasattr(main_win, "dashboard_page") and not getattr(main_win.dashboard_page, "is_history_load", False):
+            main_win.dashboard_page.current_batch_results = None
+            main_win.dashboard_page.render_empty_state()
 
     def browse_api_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select PowerFactory Python 3.12 API Folder", self.connector.pf_path)
@@ -312,7 +318,7 @@ class ImportPage(QScrollArea):
     def refresh_smr_injection_panel(self):
         current_poi = self.combo_poi_bus.currentData()
         self.combo_poi_bus.clear()
-        buses = self.connector.get_hv_busbars()
+        buses = self.connector.get_hv_busbars(min_kv=100.01)
         for b in buses:
             self.combo_poi_bus.addItem(b["label"], b)
         if current_poi and isinstance(current_poi, dict):
@@ -324,10 +330,10 @@ class ImportPage(QScrollArea):
 
         self.list_injected_smrs.clear()
         units = self.connector.get_injected_smr_units()
-        total_mw = sum(float(u.get("pgini_mw", 50.0)) for u in units)
+        total_mw = sum(float(u.get("pgini_mw", 45.0)) for u in units)
         self.lbl_injected_smr.setText(f"Injected SMR Units in Active Project ({len(units)} unit{'s' if len(units) != 1 else ''} | {total_mw:.1f} MW Total):")
         if not units:
-            self.list_injected_smrs.addItem("No SMR units injected from PLTN_SMR_50MW.dz yet.")
+            self.list_injected_smrs.addItem("No SMR units injected from SMR_v5.dz yet.")
         else:
             for u in units:
                 self.list_injected_smrs.addItem(u["label"])
@@ -348,7 +354,7 @@ class ImportPage(QScrollArea):
                 self,
                 "HV Busbar Voltage Check",
                 f"Selected busbar '{poi_name}' is {poi_kv:g} kV, whereas the built-in template transformer "
-                f"(PLTN_SMR_50MW.dz) has a fixed 150/13.8 kV HV rating.\n\n"
+                f"(SMR_v5.dz) has a fixed 150/13.8 kV HV rating.\n\n"
                 f"Proceed adding {count} SMR unit(s) to '{poi_name}'?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No
@@ -404,9 +410,21 @@ class ImportPage(QScrollArea):
 
     def update_summary_display(self):
         summary = self.connector.get_summary()
+        all_buses = summary.get("all_buses", summary.get("buses", []))
+        hv_buses = summary.get("hv_buses", summary.get("buses", []))
+        preview_list = hv_buses if hv_buses else all_buses
+        preview_str = ", ".join(preview_list[:4])
+        suffix = "..." if len(preview_list) > 4 else ""
         self.lbl_status.setText(f"Engine Status: {summary.get('status', 'Ready')}")
-        self.lbl_buses.setText(f"Substation Buses: {len(summary.get('buses', []))} buses ({', '.join(summary.get('buses', [])[:4])}...)")
-        self.lbl_gens.setText(f"Generators: {len(summary.get('generators', []))} units ({', '.join(summary.get('generators', [])[:3])}...)")
+        self.lbl_buses.setText(
+            f"Substation Buses: {len(all_buses)} total buses | {len(hv_buses)} HV buses (>100 kV)"
+            + (f" ({preview_str}{suffix})" if preview_str else "")
+        )
+        gens_list = summary.get("generators", [])
+        gen_preview = ", ".join(gens_list[:3]) + ("..." if len(gens_list) > 3 else "")
+        self.lbl_gens.setText(
+            f"Generators: {len(gens_list)} units" + (f" ({gen_preview})" if gen_preview else "")
+        )
         self.lbl_lines.setText(f"Transmission Lines: {len(summary.get('lines', []))} lines")
 
     def set_theme(self, is_dark: bool):

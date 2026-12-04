@@ -7,8 +7,9 @@ and generator rated capacities (sgn/pgini) directly.
 """
 
 import logging
+import re
 import numpy as np
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Iterable, Callable
 
 logger = logging.getLogger("SteadyStateEngine")
 
@@ -49,6 +50,77 @@ def is_smr_generator_name(gen_name: str, smr_name: Optional[str] = None) -> bool
     if names:
         return g_low in {n.lower() for n in names}
     return any(kw in g_low for kw in ("smr", "thorcon", "pltn", "reaktor"))
+
+
+def _strip_kv_suffix(name: str) -> str:
+    return re.sub(r"\s*\(\d+(?:\.\d+)?\s*kv\)\s*$", "", (name or "").strip(), flags=re.IGNORECASE).strip().lower()
+
+
+def find_best_named_object(items: Iterable[Any], target_name: Optional[str], get_name: Callable[[Any], str]):
+    """
+    Matches target_name against items using strict multi-pass priority so numbered elements
+    ('Bus 1' vs 'Bus 12', 'Line 1' vs 'Line 10') never collide via substring matching:
+      Pass 1: Exact case-insensitive match (or exact match after stripping trailing '(...kV)').
+      Pass 2: Whole-token / word-boundary match (never matching 'bus 1' inside 'bus 12').
+      Pass 3: Substring fallback only if Passes 1 & 2 found no match.
+    """
+    item_list = list(items or [])
+    if not item_list or not target_name:
+        return None
+    t_raw = target_name.strip().lower()
+    t_base = _strip_kv_suffix(target_name)
+    if not t_raw:
+        return None
+
+    indexed = []
+    for obj in item_list:
+        nm_orig = (get_name(obj) or "").strip()
+        if nm_orig:
+            indexed.append((obj, nm_orig.lower(), _strip_kv_suffix(nm_orig)))
+
+    # Pass 1: Exact match
+    for obj, nm_low, nm_base in indexed:
+        if nm_low == t_raw or (t_base and nm_base == t_base):
+            return obj
+
+    # Pass 2: Token-boundary match (avoids 'bus 1' matching 'bus 12')
+    pat_t = re.compile(rf"(?<![a-z0-9]){re.escape(t_base or t_raw)}(?![a-z0-9])")
+    for obj, nm_low, nm_base in indexed:
+        if pat_t.search(nm_low) or (nm_base and re.search(rf"(?<![a-z0-9]){re.escape(nm_base)}(?![a-z0-9])", t_base or t_raw)):
+            return obj
+
+    # Pass 3: Substring fallback
+    for obj, nm_low, _ in indexed:
+        if t_raw in nm_low or nm_low in t_raw:
+            return obj
+
+    return None
+
+
+def get_gen_sgn_mva(gen) -> float:
+    """Reads nominal apparent power sgn (MVA) from ElmSym or its linked TypSym (typ_id), scaled by ngnum."""
+    ngnum = max(1, int(safe_get_attr(gen, "ngnum", 1) or 1))
+    val = float(safe_get_attr(gen, "sgn", 0.0) or 0.0)
+    if val <= 0.0:
+        typ = safe_get_attr(gen, "typ_id", None)
+        if typ:
+            val = float(safe_get_attr(typ, "sgn", 0.0) or 0.0)
+    return val * ngnum if val > 0.0 else 0.0
+
+
+def get_gen_rated_mw(gen) -> float:
+    """Reads rated active power capacity (MW) from TypSym (sgn * cosn * ngnum), falling back to pgini or sgn."""
+    ngnum = max(1, int(safe_get_attr(gen, "ngnum", 1) or 1))
+    typ = safe_get_attr(gen, "typ_id", None)
+    if typ:
+        sgn = float(safe_get_attr(typ, "sgn", 0.0) or 0.0)
+        cosn = float(safe_get_attr(typ, "cosn", 0.85) or 0.85)
+        if sgn > 0.0:
+            return sgn * cosn * ngnum
+    pg = float(safe_get_attr(gen, "pgini", 0.0) or 0.0)
+    if pg > 0.0:
+        return pg * ngnum
+    return get_gen_sgn_mva(gen)
 
 
 def clear_pf_output(app) -> None:
@@ -161,28 +233,26 @@ class SteadyStateEngine:
             if not target_name or target_name.startswith("[None"):
                 return False
 
-            for f_name in ["scen", "scheme", "study", "var"]:
-                folder = app.GetProjectFolder(f_name)
-                if folder:
-                    for ext in ["*.IntScenario", "*.SetSchm", "*.IntScheme"]:
-                        objs = folder.GetContents(ext, 1) or []
-                        for s in objs:
-                            s_name = safe_get_attr(s, "loc_name", "")
-                            if s_name and (s_name.lower() == target_name.lower() or target_name.lower() in s_name.lower() or s_name.lower() in target_name.lower()):
-                                try:
-                                    if active_scen:
-                                        try:
-                                            active_scen.Deactivate()
-                                        except Exception:
-                                            pass
-                                    err = s.Activate()
-                                    if err == 0:
-                                        logger.info(f"Successfully activated PowerFactory Scenario: {s_name}")
-                                        return True
-                                    else:
-                                        logger.warning(f"Scenario {s_name} Activate() returned err={err}")
-                                except Exception as ex:
-                                    logger.warning(f"Could not activate scenario {s_name}: {ex}")
+            folder = app.GetProjectFolder("scen")
+            if folder:
+                objs = folder.GetContents("*.IntScenario", 1) or []
+                matched_s = find_best_named_object(objs, target_name, lambda x: safe_get_attr(x, "loc_name", ""))
+                if matched_s is not None:
+                    s_name = safe_get_attr(matched_s, "loc_name", "")
+                    try:
+                        if active_scen:
+                            try:
+                                active_scen.Deactivate()
+                            except Exception:
+                                pass
+                        err = matched_s.Activate()
+                        if err == 0:
+                            logger.info(f"Successfully activated PowerFactory Operation Scenario: {s_name}")
+                            return True
+                        else:
+                            logger.warning(f"Operation Scenario {s_name} Activate() returned err={err}")
+                    except Exception as ex:
+                        logger.warning(f"Could not activate operation scenario {s_name}: {ex}")
         except Exception as e:
             logger.warning(f"Error during scheme activation: {e}")
         return False
@@ -237,7 +307,15 @@ class SteadyStateEngine:
                     except Exception:
                         pass
                 if smr_lv_terms:
-                    for tr in (app.GetCalcRelevantObjects("*.ElmTr2") or []):
+                    all_trs = list(app.GetCalcRelevantObjects("*.ElmTr2") or [])
+                    if proj_cur:
+                        seen_tr_fn = {t.GetFullName() for t in all_trs if hasattr(t, "GetFullName")}
+                        for tr_ex in (proj_cur.GetContents("*.ElmTr2", 1) or []):
+                            fn = tr_ex.GetFullName()
+                            if "IntTemplate" not in fn and fn not in seen_tr_fn:
+                                seen_tr_fn.add(fn)
+                                all_trs.append(tr_ex)
+                    for tr in all_trs:
                         try:
                             d_tr = safe_get_attr(tr, "desc", [])
                             if any("GIAT_SMR_TEMPLATE" in str(x) for x in (d_tr if isinstance(d_tr, (list, tuple)) else [d_tr])):
@@ -247,7 +325,15 @@ class SteadyStateEngine:
                                     tr.SetAttribute("outserv", 0 if with_smr else 1)
                         except Exception:
                             pass
-                for comp in (app.GetCalcRelevantObjects("*.ElmComp") or []):
+                all_comps = list(app.GetCalcRelevantObjects("*.ElmComp") or [])
+                if proj_cur:
+                    seen_cp_fn = {c.GetFullName() for c in all_comps if hasattr(c, "GetFullName")}
+                    for cp_ex in (proj_cur.GetContents("*.ElmComp", 1) or []):
+                        fn = cp_ex.GetFullName()
+                        if "IntTemplate" not in fn and fn not in seen_cp_fn:
+                            seen_cp_fn.add(fn)
+                            all_comps.append(cp_ex)
+                for comp in all_comps:
                     try:
                         pelm = safe_get_attr(comp, "pelm", []) or []
                         if any(p in toggled_smr_gens for p in pelm):
@@ -388,7 +474,7 @@ class SteadyStateEngine:
                     q_calc = safe_get_attr(gen, "m:Q:bus1", None)
                     p_mw = float(p_calc) if p_calc is not None else float(safe_get_attr(gen, "pgini", 0.0) or 0.0)
                     q_mvar = float(q_calc) if q_calc is not None else float(safe_get_attr(gen, "qgini", 0.0) or 0.0)
-                    rated_cap = float(safe_get_attr(gen, "sgn", 0.0) or safe_get_attr(gen, "pgini", 0.0) or 0.0)
+                    rated_cap = get_gen_rated_mw(gen)
                     installed_cap_mw += rated_cap
                     generators[name] = {"p_mw": float(p_mw), "q_mvar": float(q_mvar)}
 
@@ -476,11 +562,12 @@ class SteadyStateEngine:
                     "q_gen_mvar": 0.0
                 }
 
-            # 2. Extract load flows directly from all ElmLod objects and associate with buses
+            # 2. Extract load flows directly from all in-service ElmLod objects and associate with buses
+            in_service_load_p_sum = 0.0
+            in_service_load_q_sum = 0.0
             for ld in all_loads:
                 ld_name = safe_get_attr(ld, "loc_name", "")
-                p_ld = float(safe_get_attr(ld, "m:P:bus1", 0.0) or safe_get_attr(ld, "m:P", 0.0) or safe_get_attr(ld, "plini", 0.0) or 0.0)
-                q_ld = float(safe_get_attr(ld, "m:Q:bus1", 0.0) or safe_get_attr(ld, "m:Q", 0.0) or safe_get_attr(ld, "qlini", 0.0) or 0.0)
+                outserv_ld = int(safe_get_attr(ld, "outserv", 0) or 0)
 
                 term_obj = safe_get_attr(ld, "bus1")
                 term_name = ""
@@ -493,6 +580,22 @@ class SteadyStateEngine:
                         parent_obj = term_obj.GetParent()
                         if parent_obj and hasattr(parent_obj, "loc_name"):
                             term_name = parent_obj.loc_name
+
+                if outserv_ld == 1:
+                    loads_dict[ld_name] = {"p_mw": 0.0, "q_mvar": 0.0, "bus": term_name}
+                    continue
+
+                p_ld_calc = safe_get_attr(ld, "m:P:bus1", None)
+                if p_ld_calc is None:
+                    p_ld_calc = safe_get_attr(ld, "m:P", None)
+                q_ld_calc = safe_get_attr(ld, "m:Q:bus1", None)
+                if q_ld_calc is None:
+                    q_ld_calc = safe_get_attr(ld, "m:Q", None)
+
+                p_ld = float(p_ld_calc) if p_ld_calc is not None else float(safe_get_attr(ld, "plini", 0.0) or 0.0)
+                q_ld = float(q_ld_calc) if q_ld_calc is not None else float(safe_get_attr(ld, "qlini", 0.0) or 0.0)
+                in_service_load_p_sum += abs(p_ld)
+                in_service_load_q_sum += abs(q_ld)
 
                 loads_dict[ld_name] = {
                     "p_mw": round(abs(p_ld), 2),
@@ -545,8 +648,8 @@ class SteadyStateEngine:
                         bus_powers[term_name]["p_mw"] = bus_powers[term_name]["p_gen_mw"]
                         bus_powers[term_name]["q_mvar"] = bus_powers[term_name]["q_gen_mvar"]
 
-            load_p = pf_summary.get("c:LoadP", sum(float(safe_get_attr(ld, "m:P:bus1", 0.0) or safe_get_attr(ld, "plini", 0.0) or 0.0) for ld in all_loads))
-            load_q = pf_summary.get("c:LoadQ", sum(float(safe_get_attr(ld, "m:Q:bus1", 0.0) or safe_get_attr(ld, "qlini", 0.0) or 0.0) for ld in all_loads))
+            load_p = pf_summary.get("c:LoadP", in_service_load_p_sum)
+            load_q = pf_summary.get("c:LoadQ", in_service_load_q_sum)
             load_s = pf_summary.get("c:LoadS", np.sqrt(load_p**2 + load_q**2))
 
             load_pnom = pf_summary.get("c:LoadPnom", load_p)
@@ -574,7 +677,11 @@ class SteadyStateEngine:
             loadcos = pf_summary.get("c:Loadcos", (load_p / load_s) if load_s > 0 else 0.95)
             motcos = pf_summary.get("c:Motcos", 0.0)
 
-            v_vals = list(bus_voltages.values()) if bus_voltages else [1.0]
+            v_vals_gt20 = [
+                v for b, v in bus_voltages.items()
+                if float(bus_nominal_kv.get(b, 150.0) or 0.0) > 20.0
+            ]
+            v_vals = v_vals_gt20 if v_vals_gt20 else (list(bus_voltages.values()) if bus_voltages else [1.0])
             l_vals = list(line_loadings.values()) if line_loadings else [0.0]
 
             return {
@@ -707,11 +814,7 @@ class SteadyStateEngine:
             target_bus = None
             if terms:
                 if target_bus_name:
-                    for b in terms:
-                        name = safe_get_attr(b, "loc_name")
-                        if name and (target_bus_name.lower() == name.lower() or target_bus_name.lower() in name.lower() or name.lower() in target_bus_name.lower()):
-                            target_bus = b
-                            break
+                    target_bus = find_best_named_object(terms, target_bus_name, lambda x: safe_get_attr(x, "loc_name", ""))
                 if not target_bus:
                     target_bus = terms[0]
 
@@ -832,11 +935,21 @@ class SteadyStateEngine:
                 if ib_ka <= 0.0 and ik_ka > 0.0:
                     ib_ka = ik_ka
 
+                # Detect nominal network frequency (50 Hz vs 60 Hz) from ElmNet
+                f_hz = 50.0
+                try:
+                    for net_obj in (app.GetCalcRelevantObjects("*.ElmNet") or []):
+                        fr_val = safe_get_attr(net_obj, "frnom", None)
+                        if fr_val is not None and float(fr_val) > 10.0:
+                            f_hz = float(fr_val)
+                            break
+                except Exception:
+                    f_hz = 50.0
+
                 # True IEC 60909 Thermal Equivalent Current formula: Ith = Ik'' * sqrt(m + n)
                 # Where m accounts for DC component decay over fault duration Tk, and n accounts for AC decay
                 if ith_ka <= 0.0 and ik_ka > 0.0:
                     tk_dur = float(safe_get_attr(shc, "Tk", 1.0) or 1.0)
-                    f_hz = 50.0
                     term = 2.0 * f_hz * tk_dur * np.log(max(1.0001, kappa) - 1.0)
                     m_factor = (np.exp(2.0 * term) - 1.0) / (2.0 * term) if term != 0 else 0.0
                     m_factor = max(0.0, float(m_factor))
@@ -845,9 +958,20 @@ class SteadyStateEngine:
 
                 pcc_name = safe_get_attr(target_bus, "loc_name", target_bus_name or "PCC Bus")
 
-                # Get total SMR active/rated capacity across all mapped SMR units (for PCC Short Circuit Ratio)
+                # Get total SMR rated capacity across all mapped SMR units (including outserv=1 in Without-SMR)
                 smr_mw = 0.0
-                gens = app.GetCalcRelevantObjects("*.ElmSym") or []
+                proj_cur = app.GetActiveProject()
+                gens = list(app.GetCalcRelevantObjects("*.ElmSym") or [])
+                if proj_cur:
+                    seen_g = {g.GetFullName() for g in gens if hasattr(g, "GetFullName")}
+                    for g_ex in (proj_cur.GetContents("*.ElmSym", 1) or []):
+                        try:
+                            fn = g_ex.GetFullName()
+                            if "IntTemplate" not in fn and fn not in seen_g:
+                                seen_g.add(fn)
+                                gens.append(g_ex)
+                        except Exception:
+                            pass
                 matched_smr_gens = [g for g in gens if is_smr_generator_name(safe_get_attr(g, "loc_name", ""), smr_name)]
                 if not matched_smr_gens:
                     matched_smr_gens = [g for g in gens if is_smr_generator_name(safe_get_attr(g, "loc_name", ""), None)]
@@ -855,7 +979,17 @@ class SteadyStateEngine:
                     # Prefer SMR units connected directly or via GSU to target_bus if multiple POIs exist
                     pcc_unit_mws = []
                     all_unit_mws = []
-                    trafos = app.GetCalcRelevantObjects("*.ElmTr2") or []
+                    trafos = list(app.GetCalcRelevantObjects("*.ElmTr2") or [])
+                    if proj_cur:
+                        seen_tr = {t.GetFullName() for t in trafos if hasattr(t, "GetFullName")}
+                        for tr_ex in (proj_cur.GetContents("*.ElmTr2", 1) or []):
+                            try:
+                                fn = tr_ex.GetFullName()
+                                if "IntTemplate" not in fn and fn not in seen_tr:
+                                    seen_tr.add(fn)
+                                    trafos.append(tr_ex)
+                            except Exception:
+                                pass
                     pcc_lv_terms = set()
                     if target_bus:
                         pcc_lv_terms.add(target_bus)
@@ -870,9 +1004,10 @@ class SteadyStateEngine:
                                 pcc_lv_terms.add(ct_hv)
                     for sg in matched_smr_gens:
                         try:
-                            mw = float(safe_get_attr(sg, "pgini", 0.0) or 0.0)
+                            mw = get_gen_rated_mw(sg)
                             if mw <= 0.0:
-                                mw = float(safe_get_attr(sg, "sgn", 0.0) or 0.0)
+                                ng = max(1, int(safe_get_attr(sg, "ngnum", 1) or 1))
+                                mw = float(safe_get_attr(sg, "pgini", 0.0) or 0.0) * ng
                             if mw > 0.0:
                                 all_unit_mws.append(mw)
                                 b1 = safe_get_attr(sg, "bus1", None)
@@ -892,6 +1027,7 @@ class SteadyStateEngine:
 
                 return {
                     "pcc_bus": pcc_name,
+                    "nominal_freq_hz": round(f_hz, 2),
                     "short_circuit_power_mva": round(sk_mva, 2),
                     "short_circuit_current_ka": round(ik_ka, 2),
                     "peak_current_ka": round(ip_ka, 2),

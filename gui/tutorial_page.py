@@ -66,8 +66,8 @@ class TutorialPage(QScrollArea):
             "  1. Ensure DIgSILENT PowerFactory (2024 / 2023 / 2022) and Python 3.12 API path are configured (click 'Browse API Folder...' and 'Reconnect API' if needed).\n"
             "  2. Select an installed PowerFactory project from Section 2 (click '🔄 Refresh Projects' to update the list), then click '✅ Activate Selected Project'.\n"
             "  3. Or, to load an external archive, click 'Browse .pfd File...' in Section 3 and click 'Load & Import .pfd' to import via PowerFactory ComPfdimport and auto-activate it.\n"
-            "  4. Add SMR Units (Section 4): Select any HV POI busbar (e.g., 150 kV), set how many 50 MW units to add from the built-in PLTN_SMR_50MW.dz template, and click '➕ Add SMR Unit(s)'. Repeat on the same or different HV buses to place multiple SMRs, or remove injected units anytime.\n"
-            "  5. Verify the Active Grid Model Status Summary shows 'Connected to PowerFactory' along with detected buses, generators, and lines."
+            "  4. Add SMR Units (Section 4): Select any HV POI busbar (>100 kV), set how many 45 MW (52.94 MVA) units to add from the built-in SMR_v5.dz template (with SEXS AVR, gov_iPWR_v1 governor, and 60 MVA step-up transformer), and click '➕ Add SMR Unit(s)'. Repeat on the same or different HV buses to place multiple SMRs, or remove injected units anytime.\n"
+            "  5. Verify the Active Grid Model Status Summary shows 'Connected to PowerFactory' along with total buses, High-Voltage buses (>100 kV), generators, and lines."
         )
         self.b_s1.setWordWrap(True)
         self.b_s1.setFont(QFont("Segoe UI", 10))
@@ -82,12 +82,12 @@ class TutorialPage(QScrollArea):
         self.t_s2.setFont(QFont("Segoe UI", 12, QFont.Bold))
         self.b_s2 = QLabel(
             "How Smart Auto-Detection & Manual Configuration work:\n"
-            "  1. SMR Generator Unit(s) (Multi-Select & 1b Contingency Mode): Auto-detects all generators matching 'SMR', 'PLTN', 'Reaktor', 'Thorcon', or injected via PLTN_SMR_50MW.dz. All checked SMR units are toggled Out-of-Service (0 MW) in Without-SMR scenarios. Choose 'Single SMR Unit N-1' or 'Simultaneous Plant Trip' for DYN-01/DYN-02.\n"
-            "  2. PCC Substation Busbar: Auto-detects the HV interconnection busbar across any SMR step-up transformer for Short-Circuit calculations.\n"
-            "  3. Largest Non-SMR Generator: Auto-detects the largest conventional generator (pgini / sgn) for Gen Trip (DYN-11 to DYN-14).\n"
+            "  1. SMR Generator Unit(s) (Multi-Select & 1b Contingency Mode): Auto-detects all generators matching 'SMR', 'PLTN', 'Reaktor', 'Thorcon', or injected via SMR_v5.dz. All checked SMR units are toggled Out-of-Service (0 MW) in Without-SMR scenarios. Choose 'Single SMR Unit N-1' or 'Simultaneous Plant Trip' for DYN-01/DYN-02.\n"
+            "  2. PCC Substation Busbar (>100 kV): Lists High-Voltage (>100 kV) busbars and auto-detects the HV interconnection busbar across any SMR step-up transformer for Short-Circuit calculations.\n"
+            "  3. Largest Non-SMR Generator: Auto-detects the largest conventional generator (pgini / TypSym sgn) for Gen Trip (DYN-11 to DYN-14).\n"
             "  4. Tripped Load Substation Bus(es) (Multi-Bus Selection): Aggregates all loads per HV substation busbar, prioritizing [Load-Only] substations. You can check one or multiple substations in the dropdown—all ElmLod loads at the selected buses will trip simultaneously at t = 1.00 s while preserving all generators and transmission lines.\n"
             "  5. Tripped Transmission Line (N-1 & N-2): Primary critical line for N-1 (DYN-07 to DYN-10), plus '5b. Second Tripped Transmission Line' for simultaneous N-2 Double Line Fault & Trip (DYN-15 to DYN-18).\n"
-            "  6. Operation Scenarios & RMS Settings: Auto-detects native 'Peak Load'/'WBP' and 'Low Load'/'LWBP' scenarios (with manual dropdown override or % Load Scaling fallback) and lets you set the Dynamic RMS stop time (tstop).\n\n"
+            "  6. Operation Scenarios & RMS Settings: Lists native PowerFactory Operation Scenarios (IntScenario) for 'Peak Load'/'WBP' and 'Low Load'/'LWBP' (with manual dropdown override or % Load Scaling fallback) and lets you set the Dynamic RMS stop time (tstop) while automatically preserving your model state after execution.\n\n"
             "Execution:\n"
             "  • Click 'Execute All 26 Impact Assessment Scenarios' to run all Load Flow, Short Circuit, and Dynamic RMS simulations and auto-save results to JSON history."
         )
@@ -105,9 +105,9 @@ class TutorialPage(QScrollArea):
         self.b_s3 = QLabel(
             "Navigating the Dashboard (or loading past runs via Saved Assessment History):\n"
             "  • Master 26-Scenario Compliance Matrix Tab: Complete results table for all 26 scenarios. Click any row to open the detailed PowerFactory calculation summary box.\n"
-            "  • Load Flow Tab: Section 1 shows a 2x2 Comparative Overview across LF-01 to LF-04. Section 2 shows a full-width 4x1 Detailed Element Inspector plotting ALL High-Voltage buses (≥100 kV), bus P/Q powers, all line loadings (≤100%), and all generator outputs.\n"
+            "  • Load Flow Tab: Section 1 shows a 2x2 Comparative Overview across LF-01 to LF-04 (>20 kV voltage limits 0.90–1.05 p.u. and line loading ≤100%). Section 2 shows a full-width 4x1 Detailed Element Inspector plotting HV bus voltages, bus P/Q powers, all line loadings, and all generator outputs.\n"
             "  • Short Circuit Tab: Full-width 3x1 stacked view of Short-Circuit Power S\"k (MVA), Initial Fault Current I\"k (kA), and Short Circuit Ratio (SCR ≥ 3.0) at the selected PCC busbar.\n"
-            "  • Dynamic RMS Tab: Section 1 shows a 2x2 Comparative Overlay of all 5 primary contingency types (SMR, Gen, Load, N-1 Line, N-2 Lines). Section 2 is a full-width 4x1 Transient Inspector for individual scenarios (DYN-01 to DYN-18) supporting multi-bus curves and transient-phase Frequency Nadir/Peak detection (±2% band)."
+            "  • Dynamic RMS Tab: Section 1 shows a 2x2 Comparative Overlay of all 5 primary contingency types. Section 2 is a full-width 4x1 Transient Inspector for individual scenarios (DYN-01 to DYN-18) with multi-select generator dynamic curves (f, V, P, Q) and compliance verification for both Frequency (±2%) and Post-Contingency Voltage (0.90–1.05 p.u.)."
         )
         self.b_s3.setWordWrap(True)
         self.b_s3.setFont(QFont("Segoe UI", 10))
@@ -122,10 +122,10 @@ class TutorialPage(QScrollArea):
         self.t_s4.setFont(QFont("Segoe UI", 12, QFont.Bold))
         self.b_s4 = QLabel(
             "Exporting Official PDF Reports:\n"
-            "  1. Click '📄 Export Executive Grid Impact PDF Report'.\n"
-            "  2. Choose a save location on your computer.\n"
-            "  3. The exporter generates a multi-page PDF report featuring active project element names, "
-            "the Master 26-Scenario Compliance Matrix (Load Flow, Short Circuit, Dynamic N-1 & N-2), embedded comparative charts, and technical compliance narratives."
+            "  1. Ensure you have executed the 26-Scenario Assessment in Step 2 or loaded a saved run in Step 3.\n"
+            "  2. Click '📄 Export Executive Grid Impact PDF Report' and choose a save location on your computer.\n"
+            "  3. The exporter generates a multi-page executive PDF report containing the Executive Compliance Overview, "
+            "ESDM No. 20/2020 Technical Assessment Standards, and the Master 26-Scenario Compliance Matrix & Failure Rationales Table (with non-compliant scenarios highlighted in red)."
         )
         self.b_s4.setWordWrap(True)
         self.b_s4.setFont(QFont("Segoe UI", 10))

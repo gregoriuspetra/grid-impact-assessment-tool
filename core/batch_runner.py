@@ -6,6 +6,7 @@ Orchestrates Load Flow, Short Circuit, and Dynamic RMS simulations with dynamic 
 
 import os
 import json
+import math
 import logging
 import datetime
 import numpy as np
@@ -16,6 +17,26 @@ from core.dynamic_sim import DynamicSimEngine
 from core.grid_code_rules import GridCodeChecker
 
 logger = logging.getLogger("BatchRunner")
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    """Recursively converts NumPy scalars/arrays and replaces NaN/Inf floats with 0.0 for strict JSON safety."""
+    if isinstance(val, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_value(v) for v in val]
+    if isinstance(val, np.ndarray):
+        return _sanitize_json_value(val.tolist())
+    if isinstance(val, (np.bool_, bool)):
+        return bool(val)
+    if isinstance(val, np.integer):
+        return int(val)
+    if isinstance(val, (np.floating, float)):
+        f = float(val)
+        return f if math.isfinite(f) else 0.0
+    if isinstance(val, int):
+        return val
+    return val
 
 class GridImpactBatchRunner:
     """Executes the full 22-Scenario Assessment Suite with JSON history persistence."""
@@ -39,15 +60,15 @@ class GridImpactBatchRunner:
         filename = f"Assessment_{proj_clean}_{timestamp}.json"
         filepath = os.path.join(self.history_dir, filename)
 
-        save_payload = {
+        save_payload = _sanitize_json_value({
             "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "filename": filename,
             "filepath": filepath,
             **batch_results
-        }
+        })
 
         with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(save_payload, f, indent=2)
+            json.dump(save_payload, f, indent=2, allow_nan=False)
 
         logger.info(f"Saved assessment results to local history: {filepath}")
         return filepath
@@ -101,6 +122,29 @@ class GridImpactBatchRunner:
         current_step = 0
         sim_duration_sec = max(1.5, float(sim_duration_sec))
 
+        project_snapshot = None
+        if self.connector and hasattr(self.connector, "capture_project_state"):
+            project_snapshot = self.connector.capture_project_state()
+
+        try:
+            return self._execute_26_scenarios_inner(
+                mapping, low_load_ratio, progress_callback, sim_duration_sec, results_db, total_scenarios
+            )
+        finally:
+            if project_snapshot is not None and hasattr(self.connector, "restore_project_state"):
+                self.connector.restore_project_state(project_snapshot)
+
+    def _execute_26_scenarios_inner(
+        self,
+        mapping: Dict[str, str],
+        low_load_ratio: float,
+        progress_callback: Optional[Callable[[int, str], None]],
+        sim_duration_sec: float,
+        results_db: list,
+        total_scenarios: int
+    ) -> Dict[str, Any]:
+        current_step = 0
+
         def update_progress(msg: str):
             nonlocal current_step
             current_step += 1
@@ -114,7 +158,21 @@ class GridImpactBatchRunner:
         big_load_display = big_load_name.replace(" | ", ", ")
         crit_line_name = mapping.get("critical_line") or "Critical Line"
         crit_line_2_name = mapping.get("critical_line_2") or crit_line_name
-        n2_lines_target = f"{crit_line_name} | {crit_line_2_name}"
+        if crit_line_2_name.strip().lower() == crit_line_name.strip().lower() and self.connector:
+            try:
+                avail_lines = self.connector.get_grid_elements().get("lines", []) or []
+                alt_line = next((ln for ln in avail_lines if ln.strip().lower() != crit_line_name.strip().lower()), None)
+                if alt_line:
+                    crit_line_2_name = alt_line
+                    mapping = dict(mapping, critical_line_2=crit_line_2_name)
+            except Exception:
+                pass
+        if crit_line_2_name.strip().lower() != crit_line_name.strip().lower():
+            n2_lines_target = f"{crit_line_name} | {crit_line_2_name}"
+            n2_lines_display = f"{crit_line_name} & {crit_line_2_name}"
+        else:
+            n2_lines_target = crit_line_name
+            n2_lines_display = crit_line_name
         non_smr_gen_name = mapping.get("largest_non_smr_gen") or "Largest Non-SMR Gen"
 
         # 1. LOAD FLOW SCENARIOS (4 Runs)
@@ -276,6 +334,7 @@ class GridImpactBatchRunner:
                     "score_pct": comp["compliance_score_pct"],
                     "failure_reason": comp["failure_summary"],
                     "pcc_bus": pcc_exact,
+                    "nominal_freq_hz": float(res.get("nominal_freq_hz", 50.0) or 50.0),
                     "short_circuit_power_mva": sk,
                     "short_circuit_current_ka": ik,
                     "peak_current_ka": ip,
@@ -319,6 +378,7 @@ class GridImpactBatchRunner:
                     rx = 0.10
                     kappa = 1.02 + 0.98 * np.exp(-3.0 * rx)
                     ip = round(kappa * np.sqrt(2.0) * ik, 2)
+                    ib = round(ik * 0.98 if with_smr else ik, 2)
                     term = 2.0 * 50.0 * 1.0 * np.log(max(1.0001, kappa) - 1.0)
                     m_factor = max(0.0, float((np.exp(2.0 * term) - 1.0) / (2.0 * term))) if term != 0 else 0.0
                     ith = round(float(ik * np.sqrt(m_factor + 1.0)), 2)
@@ -367,10 +427,10 @@ class GridImpactBatchRunner:
             ("DYN-13", f"Disconnection of Largest Non-SMR Gen ({non_smr_gen_name}) - Without SMR (Peak)", False, 1.00, "Gen Trip", non_smr_gen_name),
             ("DYN-14", f"Disconnection of Largest Non-SMR Gen ({non_smr_gen_name}) - Without SMR (Low)", False, low_load_ratio, "Gen Trip", non_smr_gen_name),
 
-            ("DYN-15", f"N-2 Disconnection of Lines ({crit_line_name} & {crit_line_2_name}) - With SMR (Peak)", True, 1.00, "N-2 Line Trip", n2_lines_target),
-            ("DYN-16", f"N-2 Disconnection of Lines ({crit_line_name} & {crit_line_2_name}) - With SMR (Low)", True, low_load_ratio, "N-2 Line Trip", n2_lines_target),
-            ("DYN-17", f"N-2 Disconnection of Lines ({crit_line_name} & {crit_line_2_name}) - Without SMR (Peak)", False, 1.00, "N-2 Line Trip", n2_lines_target),
-            ("DYN-18", f"N-2 Disconnection of Lines ({crit_line_name} & {crit_line_2_name}) - Without SMR (Low)", False, low_load_ratio, "N-2 Line Trip", n2_lines_target),
+            ("DYN-15", f"N-2 Disconnection of Lines ({n2_lines_display}) - With SMR (Peak)", True, 1.00, "N-2 Line Trip", n2_lines_target),
+            ("DYN-16", f"N-2 Disconnection of Lines ({n2_lines_display}) - With SMR (Low)", True, low_load_ratio, "N-2 Line Trip", n2_lines_target),
+            ("DYN-17", f"N-2 Disconnection of Lines ({n2_lines_display}) - Without SMR (Peak)", False, 1.00, "N-2 Line Trip", n2_lines_target),
+            ("DYN-18", f"N-2 Disconnection of Lines ({n2_lines_display}) - Without SMR (Low)", False, low_load_ratio, "N-2 Line Trip", n2_lines_target),
         ]
 
         for code, name, with_smr, load_factor, event_desc, target_elem in dyn_configs:
@@ -387,13 +447,14 @@ class GridImpactBatchRunner:
                     load_factor=load_factor,
                     smr_name=smr_gen_name
                 )
-                comp = GridCodeChecker.evaluate(res)
+                comp = GridCodeChecker.evaluate({"category": "Dynamic RMS", "name": name, **res})
                 sim_ok = res.get("sim_success", True) is not False
-                nadir = float(res.get('freq_nadir_hz', 0.0 if not sim_ok else (49.15 if event_desc == "SMR Trip" else (49.35 if event_desc == "Gen Trip" else (50.55 if event_desc == "Load Trip" else (49.48 if event_desc == "N-2 Line Trip" else 49.60))))))
+                nom_freq = float(res.get('nominal_freq_hz', 50.0) or 50.0)
+                nadir = float(res.get('freq_nadir_hz', 0.0 if not sim_ok else (nom_freq if event_desc == "Load Trip" else (49.15 if event_desc == "SMR Trip" else (49.35 if event_desc == "Gen Trip" else (49.48 if event_desc == "N-2 Line Trip" else 49.60))))))
+                f_max = float(res.get('freq_max_hz', 0.0 if not sim_ok else (50.55 if event_desc == "Load Trip" else nom_freq)))
                 min_v = float(res.get('min_voltage_pu', 0.0 if not sim_ok else 0.90))
                 nom_kv = float(res.get('nominal_voltage_kv', 150.0))
                 min_v_kv = float(res.get('min_voltage_kv', round(min_v * nom_kv, 2)))
-                nom_freq = float(res.get('nominal_freq_hz', 60.0 if nadir > 55.0 else 50.0))
                 is_live = bool(res.get('is_live_pf', False))
                 monitored_bus = res.get("monitored_bus_name") or pcc_bus_name
                 monitored_bus_2 = res.get("monitored_bus_2_name")
@@ -404,8 +465,13 @@ class GridImpactBatchRunner:
                     bus_summary_lbl = f"{monitored_bus} & {monitored_bus_2}"
                 else:
                     bus_summary_lbl = monitored_bus
+                freq_summary_lbl = (
+                    f"Freq Peak: {f_max:.2f} Hz (Nadir: {nadir:.2f} Hz)"
+                    if event_desc == "Load Trip"
+                    else f"Freq Nadir: {nadir:.2f} Hz (Peak: {f_max:.2f} Hz)"
+                )
                 details_str = (
-                    f"Bus: {bus_summary_lbl} ({nom_kv:.1f} kV), Freq Nadir: {nadir:.2f} Hz, V_min: {min_v_kv:.2f} kV ({min_v:.3f} p.u.), Stop: {sim_duration_sec:.1f}s" + (" [Live PF]" if is_live else "")
+                    f"Bus: {bus_summary_lbl} ({nom_kv:.1f} kV), {freq_summary_lbl}, V_min: {min_v_kv:.2f} kV ({min_v:.3f} p.u.), Stop: {sim_duration_sec:.1f}s" + (" [Live PF]" if is_live else "")
                     if sim_ok
                     else f"❌ {res.get('sim_error', 'PowerFactory Dynamic RMS failed.')}"
                 )
@@ -427,6 +493,7 @@ class GridImpactBatchRunner:
                     "score_pct": comp["compliance_score_pct"],
                     "failure_reason": comp["failure_summary"],
                     "freq_nadir_hz": nadir,
+                    "freq_max_hz": f_max,
                     "nominal_freq_hz": nom_freq,
                     "min_voltage_pu": min_v,
                     "min_voltage_kv": min_v_kv,
@@ -440,6 +507,8 @@ class GridImpactBatchRunner:
                     "is_live_pf": is_live,
                     "details": details_str
                 }
+                if "generator_dynamics" in res and res["generator_dynamics"]:
+                    scen_entry["generator_dynamics"] = res["generator_dynamics"]
                 if multi_bus_series:
                     scen_entry["multi_bus_series"] = multi_bus_series
                 if monitored_bus_2 and monitored_bus_2 != monitored_bus:
@@ -473,6 +542,7 @@ class GridImpactBatchRunner:
                         "score_pct": 0.0,
                         "failure_reason": err_str,
                         "freq_nadir_hz": 0.0,
+                        "freq_max_hz": 0.0,
                         "min_voltage_pu": 0.0,
                         "time_sec": [],
                         "frequency_hz": [],
@@ -483,7 +553,6 @@ class GridImpactBatchRunner:
                         "details": f"❌ {err_str}"
                     })
                 else:
-                    nadir = 49.15 if event_desc == "SMR Trip" else (49.35 if event_desc == "Gen Trip" else (50.55 if event_desc == "Load Trip" else (49.48 if event_desc == "N-2 Line Trip" else 49.60)))
                     fb_model = self.dynamic_engine._generate_physics_model(
                         event_type=event_desc,
                         fault_clearing_time_ms=120.0,
@@ -494,6 +563,10 @@ class GridImpactBatchRunner:
                         target_element_name=target_elem,
                         monitored_bus_name=pcc_bus_name
                     )
+                    fb_comp = GridCodeChecker.evaluate({"category": "Dynamic RMS", "name": name, **fb_model})
+                    nadir = float(fb_model.get("freq_nadir_hz", 49.35))
+                    f_max_fb = float(fb_model.get("freq_max_hz", 50.0))
+                    fb_freq_lbl = f"Freq Peak: {f_max_fb:.2f} Hz (Nadir: {nadir:.2f} Hz)" if event_desc == "Load Trip" else f"Freq Nadir: {nadir:.2f} Hz (Peak: {f_max_fb:.2f} Hz)"
                     fb_entry = {
                         "code": code,
                         "category": "Dynamic RMS",
@@ -508,19 +581,26 @@ class GridImpactBatchRunner:
                         "target_bus": pcc_bus_name,
                         "monitored_bus_name": fb_model.get("monitored_bus_name") or pcc_bus_name,
                         "sim_duration_sec": sim_duration_sec,
-                        "status": "COMPLIANT",
-                        "score_pct": 100.0,
-                        "failure_reason": "All ESDM Grid Code criteria satisfied.",
+                        "status": fb_comp["overall_status"],
+                        "score_pct": fb_comp["compliance_score_pct"],
+                        "failure_reason": fb_comp["failure_summary"],
                         "freq_nadir_hz": nadir,
-                        "min_voltage_pu": 0.90,
+                        "freq_max_hz": f_max_fb,
+                        "nominal_freq_hz": float(fb_model.get("nominal_freq_hz", 50.0)),
+                        "min_voltage_pu": float(fb_model.get("min_voltage_pu", 0.90)),
+                        "min_voltage_kv": float(fb_model.get("min_voltage_kv", 135.0)),
+                        "nominal_voltage_kv": float(fb_model.get("nominal_voltage_kv", 150.0)),
                         "time_sec": fb_model.get("time_sec", []),
                         "frequency_hz": fb_model.get("frequency_hz", []),
                         "voltage_pu": fb_model.get("voltage_pu", []),
+                        "voltage_kv": fb_model.get("voltage_kv", []),
                         "active_power_mw": fb_model.get("active_power_mw", []),
                         "reactive_power_mvar": fb_model.get("reactive_power_mvar", []),
                         "is_live_pf": False,
-                        "details": f"Bus: {pcc_bus_name}, Freq Nadir: {nadir:.2f} Hz, Clearing: 120ms, Stop Time: {sim_duration_sec:.1f}s"
+                        "details": f"Bus: {pcc_bus_name}, {fb_freq_lbl}, Clearing: 120ms, Stop Time: {sim_duration_sec:.1f}s"
                     }
+                    if "generator_dynamics" in fb_model and fb_model["generator_dynamics"]:
+                        fb_entry["generator_dynamics"] = fb_model["generator_dynamics"]
                     if "multi_bus_series" in fb_model:
                         fb_entry["multi_bus_series"] = fb_model["multi_bus_series"]
                     for k2 in (
@@ -534,8 +614,9 @@ class GridImpactBatchRunner:
 
         sim_error_count = sum(1 for r in results_db if r.get("sim_success", True) is False or r.get("status") == "SIMULATION ERROR")
         sim_success_count = len(results_db) - sim_error_count
+        non_compliant_count = sum(1 for r in results_db if r["status"] == "NON-COMPLIANT")
 
-        batch_results = {
+        batch_results = _sanitize_json_value({
             "pf_online": self.connector.is_connected if self.connector else False,
             "project_name": (self.connector.active_project_name if self.connector else "Active Grid Project") or "Active Grid Project",
             "mapping": mapping,
@@ -543,10 +624,11 @@ class GridImpactBatchRunner:
             "total_count": len(results_db),
             "sim_success_count": sim_success_count,
             "sim_error_count": sim_error_count,
+            "non_compliant_count": non_compliant_count,
             "passed_count": sum(1 for r in results_db if r["status"] == "COMPLIANT"),
             "failed_count": sum(1 for r in results_db if r["status"] != "COMPLIANT"),
             "scenarios": results_db
-        }
+        })
 
         # Auto-save to local JSON history database
         self.save_results_to_history(batch_results)

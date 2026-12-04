@@ -216,6 +216,7 @@ class ScenarioPage(QScrollArea):
         self.is_dark = True
         self.latest_batch_results = None
         self.elements_loaded = False
+        self._is_running_batch = False
 
         self.setWidgetResizable(True)
         self.main_content = QWidget()
@@ -624,6 +625,8 @@ class ScenarioPage(QScrollArea):
             )
 
     def run_22_scenarios(self):
+        if self._is_running_batch:
+            return
         if not self.elements_loaded:
             self.refresh_element_mapping()
 
@@ -671,15 +674,31 @@ class ScenarioPage(QScrollArea):
             self.lbl_status_log.setText(f"Status: [{pct}%] {msg}")
             QApplication.processEvents()
 
-        results = self.batch_runner.run_all_22_scenarios(
-            mapping,
-            low_ratio,
-            update_progress,
-            sim_duration_sec=sim_stop_time_sec
-        )
+        main_win = self.window()
+        self._is_running_batch = True
+        self.btn_run_22.setEnabled(False)
+        self.card_mapper.setEnabled(False)
+        self.card_load.setEnabled(False)
+        if hasattr(main_win, "sidebar"):
+            main_win.sidebar.setEnabled(False)
+
+        try:
+            results = self.batch_runner.run_all_22_scenarios(
+                mapping,
+                low_ratio,
+                update_progress,
+                sim_duration_sec=sim_stop_time_sec
+            )
+        finally:
+            self._is_running_batch = False
+            self.btn_run_22.setEnabled(True)
+            self.card_mapper.setEnabled(True)
+            self.card_load.setEnabled(True)
+            if hasattr(main_win, "sidebar"):
+                main_win.sidebar.setEnabled(True)
+
         self.latest_batch_results = results
 
-        main_win = self.window()
         if hasattr(main_win, "dashboard_page"):
             main_win.dashboard_page.set_batch_results(results)
 
@@ -715,15 +734,17 @@ class ScenarioPage(QScrollArea):
                 f"Navigate to 'Step 3: Visual Dashboard' to inspect which scenarios failed and why."
             )
         else:
+            mode_lbl = "in PowerFactory" if results.get("pf_online") else "in Grid Simulation Mode"
+            exec_lbl = "PowerFactory Execution" if results.get("pf_online") else "Simulation Execution"
             self.lbl_status_log.setText(
-                f"Status: ✅ All {total_cnt} scenarios executed in PowerFactory ({results['passed_count']}/{total_cnt} Compliant)."
+                f"Status: ✅ All {total_cnt} scenarios executed {mode_lbl} ({results['passed_count']}/{total_cnt} Compliant)."
             )
             QMessageBox.information(
                 self,
                 "Batch Assessment Complete",
-                f"✅ All {total_cnt} Assessment Scenarios Executed Successfully in PowerFactory!\n\n"
+                f"✅ All {total_cnt} Assessment Scenarios Executed Successfully {mode_lbl}!\n\n"
                 f"• Project: {results['project_name']}\n"
-                f"• PowerFactory Execution: {sim_ok_cnt} / {total_cnt} Succeeded\n"
+                f"• {exec_lbl}: {sim_ok_cnt} / {total_cnt} Succeeded\n"
                 f"• Fault PCC Bus: {mapping['pcc_bus']}\n"
                 f"• Dynamic RMS Stop Time: {sim_stop_time_sec:.1f} s\n"
                 f"• ESDM Compliant: {results['passed_count']} / {total_cnt}\n\n"

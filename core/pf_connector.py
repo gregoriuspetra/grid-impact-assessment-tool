@@ -314,7 +314,7 @@ class PowerFactoryConnector:
                 if name and name not in smr_names:
                     smr_names.append(name)
                     smr_objs.append(g)
-                    smr_total_mw += self._get_gen_mw(g, 50.0)
+                    smr_total_mw += self._get_gen_mw(g, 45.0)
 
         smr_found = len(smr_names) > 0
         smr_name = " | ".join(smr_names) if smr_names else ""
@@ -367,6 +367,23 @@ class PowerFactoryConnector:
                     biggest_load = name
                     load_found = True
 
+        all_buses_objs = self.app.GetCalcRelevantObjects("*.ElmTerm") or []
+        hv_bus_objs = [
+            b for b in all_buses_objs
+            if float(b.GetAttribute("uknom") or 0.0) > 100.0 and b.GetAttribute("loc_name")
+        ]
+        has_hv_grid_buses = len(hv_bus_objs) > 0
+
+        def _is_valid_pcc_term(t_obj) -> bool:
+            if not t_obj:
+                return False
+            if not has_hv_grid_buses:
+                return True
+            try:
+                return float(t_obj.GetAttribute("uknom") or 0.0) > 100.0
+            except Exception:
+                return False
+
         # 4. Detect Critical Transmission Line & PCC Substation Busbar connected to SMR(s)
         critical_line = ""
         line_found = False
@@ -389,7 +406,7 @@ class PowerFactoryConnector:
                     except Exception:
                         pass
 
-                # Traverse Step-Up Transformers (ElmTr2) to find the High-Voltage (150kV) Substation Busbar
+                # Traverse Step-Up Transformers (ElmTr2) to find the High-Voltage (>100 kV) Substation Busbar
                 hv_terms = set(smr_terms)
                 all_trafos = self.app.GetCalcRelevantObjects("*.ElmTr2") or []
                 for tr in all_trafos:
@@ -406,15 +423,15 @@ class PowerFactoryConnector:
                     if any(t in smr_terms for t in tr_terms):
                         for t in tr_terms:
                             hv_terms.add(t)
-                            if t not in smr_terms and not pcc_bus:
+                            if t not in smr_terms and not pcc_bus and _is_valid_pcc_term(t):
                                 pcc_bus = t.GetAttribute("loc_name") or ""
                                 if pcc_bus:
                                     pcc_found = True
 
-                # Direct fallback to SMR generator terminal if no transformer
+                # Direct fallback to SMR generator terminal if valid PCC (>100 kV when HV buses exist)
                 if not pcc_bus and smr_terms:
                     for t in smr_terms:
-                        if t:
+                        if t and _is_valid_pcc_term(t):
                             pcc_bus = t.GetAttribute("loc_name") or ""
                             if pcc_bus:
                                 pcc_found = True
@@ -431,7 +448,7 @@ class PowerFactoryConnector:
                         line_found = True
                         if not pcc_bus:
                             target_term = l_ct1 if l_ct1 in hv_terms else l_ct2
-                            if target_term:
+                            if target_term and _is_valid_pcc_term(target_term):
                                 pcc_bus = target_term.GetAttribute("loc_name") or ""
                                 pcc_found = True
                         break
@@ -463,7 +480,13 @@ class PowerFactoryConnector:
 
         if not pcc_bus:
             all_buses = self.app.GetCalcRelevantObjects("*.ElmTerm") or []
-            if all_buses:
+            hv_buses = [
+                b for b in all_buses
+                if float(b.GetAttribute("uknom") or 0.0) > 100.0 and b.GetAttribute("loc_name")
+            ]
+            if hv_buses:
+                pcc_bus = hv_buses[0].GetAttribute("loc_name") or ""
+            elif all_buses:
                 pcc_bus = all_buses[0].GetAttribute("loc_name") or ""
 
         # 5. Detect Operation Scenarios ('Peak Load'/'WBP' vs 'Low Load'/'LWBP')
@@ -799,27 +822,24 @@ class PowerFactoryConnector:
             seen_ptrs = set()
             proj = self.app.GetActiveProject()
 
-            for f_name in ["scen", "scheme", "study", "var"]:
-                folder = self.app.GetProjectFolder(f_name)
-                if folder:
-                    for ext in ["*.IntScenario", "*.SetSchm", "*.IntScheme"]:
-                        objs = folder.GetContents(ext, 1)
-                        if objs:
-                            for o in objs:
-                                ptr = getattr(o, "_ptr", id(o))
-                                if ptr not in seen_ptrs:
-                                    seen_ptrs.add(ptr)
-                                    candidates.append(o)
+            scen_folder = self.app.GetProjectFolder("scen")
+            if scen_folder:
+                objs = scen_folder.GetContents("*.IntScenario", 1)
+                if objs:
+                    for o in objs:
+                        ptr = getattr(o, "_ptr", id(o))
+                        if ptr not in seen_ptrs:
+                            seen_ptrs.add(ptr)
+                            candidates.append(o)
 
             if proj and not candidates:
-                for ext in ["*.IntScenario", "*.SetSchm", "*.IntScheme"]:
-                    objs = proj.GetContents(ext, 1)
-                    if objs:
-                        for o in objs:
-                            ptr = getattr(o, "_ptr", id(o))
-                            if ptr not in seen_ptrs:
-                                seen_ptrs.add(ptr)
-                                candidates.append(o)
+                objs = proj.GetContents("*.IntScenario", 1)
+                if objs:
+                    for o in objs:
+                        ptr = getattr(o, "_ptr", id(o))
+                        if ptr not in seen_ptrs:
+                            seen_ptrs.add(ptr)
+                            candidates.append(o)
 
             for s in candidates:
                 try:
@@ -859,9 +879,12 @@ class PowerFactoryConnector:
     def get_grid_elements(self) -> Dict[str, Any]:
         """Returns ALL grid elements for Scenario Setup dropdown mapping."""
         if not self.is_connected or not self.app:
+            offline_buses = ["Pangkalpinang", "Sungailiat", "Air Anyir", "Kelapa", "Muntok", "Koba", "Toboali"]
             return {
                 "project_name": "Bangka_150kV_SMR_Integration.pfd (Default Template)",
-                "buses": ["Pangkalpinang", "Sungailiat", "Air Anyir", "Kelapa", "Muntok", "Koba", "Toboali"],
+                "buses": offline_buses,
+                "hv_buses": offline_buses,
+                "all_buses": offline_buses,
                 "lines": ["Muntok-Kelapa", "Kelapa-Pangkalpinang", "Pangkalpinang-Air Anyir", "Air Anyir-Sungailiat", "Pangkalpinang-Koba", "Koba-Toboali"],
                 "generators": ["PLTD Merawang", "PLTD Air Anyir 1", "PLTD Air Anyir 2", "PLTG MPP Air Anyir 1", "SMR Thorcon Unit 1"],
                 "loads_list": ["Pangkalpinang Load", "Sungailiat Load", "Koba Load"],
@@ -883,7 +906,13 @@ class PowerFactoryConnector:
         all_loads = self.app.GetCalcRelevantObjects("*.ElmLod")
         self._collect_operation_scenarios()
 
-        buses = [b.GetAttribute("loc_name") for b in all_buses if b.GetAttribute("loc_name")]
+        all_bus_names = [b.GetAttribute("loc_name") for b in all_buses if b.GetAttribute("loc_name")]
+        hv_buses = [
+            b.GetAttribute("loc_name")
+            for b in all_buses
+            if b.GetAttribute("loc_name") and float(b.GetAttribute("uknom") or 0.0) > 100.0
+        ]
+        buses = hv_buses if hv_buses else all_bus_names
         lines = [l.GetAttribute("loc_name") for l in all_lines if l.GetAttribute("loc_name")]
         generators = [g.GetAttribute("loc_name") for g in all_gens if g.GetAttribute("loc_name")]
         loads = [ld.GetAttribute("loc_name") for ld in all_loads if ld.GetAttribute("loc_name")]
@@ -893,14 +922,19 @@ class PowerFactoryConnector:
         total_mw = 0.0
         for ld in all_loads:
             try:
-                mw = float(ld.GetAttribute("plini") or ld.GetAttribute("m:P:bus1") or 0.0)
-                total_mw += mw
+                if int(ld.GetAttribute("outserv") or 0) == 1:
+                    continue
+                p_calc = ld.GetAttribute("m:P:bus1") if ld.HasAttribute("m:P:bus1") else None
+                mw = float(p_calc) if p_calc is not None and float(p_calc) != 0.0 else float(ld.GetAttribute("plini") or 0.0)
+                total_mw += abs(mw)
             except Exception:
                 pass
 
         return {
             "project_name": self.active_project_name or "Active PowerFactory Project",
             "buses": buses,
+            "hv_buses": hv_buses,
+            "all_buses": all_bus_names,
             "lines": lines,
             "generators": generators,
             "loads_list": loads,
@@ -955,22 +989,43 @@ class PowerFactoryConnector:
 
     @staticmethod
     def _get_gen_mw(g: Any, default_mw: float = 0.0) -> float:
+        ngnum = 1
         try:
-            if g.HasAttribute("pgini"):
+            if hasattr(g, "HasAttribute") and g.HasAttribute("ngnum"):
+                ngnum = max(1, int(g.GetAttribute("ngnum") or 1))
+        except Exception:
+            ngnum = 1
+        try:
+            if hasattr(g, "HasAttribute") and g.HasAttribute("pgini"):
                 val = float(g.GetAttribute("pgini") or 0.0)
                 if val > 0.0:
-                    return val
+                    return val * ngnum
+        except Exception:
+            pass
+        try:
+            t = g.GetAttribute("typ_id") if hasattr(g, "HasAttribute") and g.HasAttribute("typ_id") else None
+            if t and hasattr(t, "HasAttribute") and t.HasAttribute("sgn"):
+                sgn = float(t.GetAttribute("sgn") or 0.0)
+                cosn = float(t.GetAttribute("cosn") or 0.85) if t.HasAttribute("cosn") else 0.85
+                if sgn > 0.0:
+                    return sgn * cosn * ngnum
         except Exception:
             pass
         return PowerFactoryConnector._get_gen_sgn(g, default_mw)
 
     @staticmethod
-    def _get_gen_sgn(g: Any, default_mva: float = 58.8) -> float:
+    def _get_gen_sgn(g: Any, default_mva: float = 52.94) -> float:
+        ngnum = 1
+        try:
+            if hasattr(g, "HasAttribute") and g.HasAttribute("ngnum"):
+                ngnum = max(1, int(g.GetAttribute("ngnum") or 1))
+        except Exception:
+            ngnum = 1
         try:
             if hasattr(g, "HasAttribute") and g.HasAttribute("sgn"):
                 val = float(g.GetAttribute("sgn") or 0.0)
                 if val > 0.0:
-                    return val
+                    return val * ngnum
         except Exception:
             pass
         try:
@@ -978,7 +1033,7 @@ class PowerFactoryConnector:
             if t and hasattr(t, "HasAttribute") and t.HasAttribute("sgn"):
                 val = float(t.GetAttribute("sgn") or 0.0)
                 if val > 0.0:
-                    return val
+                    return val * ngnum
         except Exception:
             pass
         return default_mva
@@ -1046,6 +1101,10 @@ class PowerFactoryConnector:
             except Exception:
                 pass
 
+        # Fallback if min_kv filtered out every bus in a purely MV/LV model
+        if not buses_out and min_kv > 0.0:
+            return self.get_hv_busbars(min_kv=0.0)
+
         buses_out.sort(
             key=lambda b: (
                 0 if abs(b["uknom_kv"] - 150.0) < 1.0 else (1 if b["uknom_kv"] >= 70.0 else 2),
@@ -1105,10 +1164,10 @@ class PowerFactoryConnector:
                 if "IntTemplate" in g.GetFullName():
                     continue
                 g_name = g.GetAttribute("loc_name") or ""
-                if not (self._has_giat_tag(g, self.SMR_INJECT_TAG) or g_name.startswith("PLTN_SMR_")):
+                if not self._has_giat_tag(g, self.SMR_INJECT_TAG):
                     continue
-                pgini = self._get_gen_mw(g, 50.0)
-                sgn = self._get_gen_sgn(g, 58.8)
+                pgini = self._get_gen_mw(g, 45.0)
+                sgn = self._get_gen_sgn(g, 52.94)
 
                 poi_name = "--"
                 poi_kv = 150.0
@@ -1126,14 +1185,6 @@ class PowerFactoryConnector:
                         if hv_term:
                             poi_name = hv_term.GetAttribute("loc_name") or "--"
                             poi_kv = float(hv_term.GetAttribute("uknom") or 150.0)
-                            # Self-heal Single-Line Diagram graphics for any existing injected unit lacking IntGrf
-                            try:
-                                tpl_found = self._ensure_smr_template(proj)
-                                if tpl_found:
-                                    slot_i = sum(1 for u_prev in units if u_prev.get("poi_bus") == poi_name)
-                                    self._draw_smr_on_single_line_diagram(proj, tpl_found, hv_term, lv_term, tr_obj, g, slot_idx=slot_i)
-                            except Exception:
-                                pass
 
                 if poi_name == "--" and g.HasAttribute("desc"):
                     d = g.GetAttribute("desc") or []
@@ -1297,7 +1348,7 @@ class PowerFactoryConnector:
 
     def inject_smr_units(self, poi_bus_name: str, count: int = 1) -> Dict[str, Any]:
         """
-        Instantiates 1..N SMR units from the built-in PLTN_SMR_50MW.dz template onto poi_bus_name
+        Instantiates 1..N SMR units from the built-in SMR_v5.dz template onto poi_bus_name
         without modifying any template ratings or controller parameters.
         """
         count = max(1, int(count))
@@ -1450,14 +1501,43 @@ class PowerFactoryConnector:
             return {"success": False, "removed": 0, "message": "No active PowerFactory project."}
 
         self._activate_study_case()
-        gens = self.app.GetCalcRelevantObjects("*.ElmSym") or []
-        trafos = self.app.GetCalcRelevantObjects("*.ElmTr2") or []
-        comps = self.app.GetCalcRelevantObjects("*.ElmComp") or []
+        gens = list(self.app.GetCalcRelevantObjects("*.ElmSym") or [])
+        seen_g = {g.GetFullName() for g in gens if hasattr(g, "GetFullName")}
+        for g_ex in (proj.GetContents("*.ElmSym", 1) or []):
+            try:
+                fn = g_ex.GetFullName()
+                if "IntTemplate" not in fn and fn not in seen_g:
+                    seen_g.add(fn)
+                    gens.append(g_ex)
+            except Exception:
+                pass
+
+        trafos = list(self.app.GetCalcRelevantObjects("*.ElmTr2") or [])
+        seen_tr = {t.GetFullName() for t in trafos if hasattr(t, "GetFullName")}
+        for t_ex in (proj.GetContents("*.ElmTr2", 1) or []):
+            try:
+                fn = t_ex.GetFullName()
+                if "IntTemplate" not in fn and fn not in seen_tr:
+                    seen_tr.add(fn)
+                    trafos.append(t_ex)
+            except Exception:
+                pass
+
+        comps = list(self.app.GetCalcRelevantObjects("*.ElmComp") or [])
+        seen_cp = {c.GetFullName() for c in comps if hasattr(c, "GetFullName")}
+        for c_ex in (proj.GetContents("*.ElmComp", 1) or []):
+            try:
+                fn = c_ex.GetFullName()
+                if "IntTemplate" not in fn and fn not in seen_cp:
+                    seen_cp.add(fn)
+                    comps.append(c_ex)
+            except Exception:
+                pass
 
         targets = []
         for g in gens:
             nm = g.GetAttribute("loc_name") or ""
-            if not (self._has_giat_tag(g, self.SMR_INJECT_TAG) or nm.startswith("PLTN_SMR_")):
+            if not self._has_giat_tag(g, self.SMR_INJECT_TAG):
                 continue
             if remove_all or (gen_name and nm == gen_name):
                 targets.append(g)
@@ -1526,3 +1606,181 @@ class PowerFactoryConnector:
             "removed": len(removed_names),
             "message": f"Removed {len(removed_names)} injected SMR unit(s): {', '.join(removed_names)}" if removed_names else "No matching injected SMR units found."
         }
+
+    def capture_project_state(self) -> Optional[Dict[str, Any]]:
+        """Snapshots active scenario, outserv flags, load scaling, and ComInc/ComSim pointers before a batch run."""
+        if not self.is_connected or not self.app:
+            return None
+        app = self.app
+        snap: Dict[str, Any] = {
+            "active_scenario": None,
+            "outserv": [],
+            "load_scales": [],
+            "cmd_attrs": {},
+        }
+        try:
+            if hasattr(app, "GetActiveScenario"):
+                snap["active_scenario"] = app.GetActiveScenario()
+        except Exception:
+            pass
+
+        proj = None
+        try:
+            proj = app.GetActiveProject()
+        except Exception:
+            pass
+
+        def _collect_all(cls_pat: str):
+            objs = list(app.GetCalcRelevantObjects(cls_pat) or [])
+            if proj:
+                seen = {o.GetFullName() for o in objs if hasattr(o, "GetFullName")}
+                for extra in (proj.GetContents(cls_pat, 1) or []):
+                    try:
+                        fn = extra.GetFullName()
+                        if "IntTemplate" not in fn and fn not in seen:
+                            seen.add(fn)
+                            objs.append(extra)
+                    except Exception:
+                        pass
+            return objs
+
+        for cls in ("*.ElmSym", "*.ElmTr2", "*.ElmComp", "*.ElmDsl"):
+            try:
+                for obj in _collect_all(cls):
+                    if obj and hasattr(obj, "HasAttribute") and obj.HasAttribute("outserv"):
+                        snap["outserv"].append((obj, obj.GetAttribute("outserv")))
+            except Exception:
+                pass
+
+        try:
+            for ld in _collect_all("*.ElmLod"):
+                if ld and hasattr(ld, "HasAttribute") and ld.HasAttribute("scale_factor"):
+                    snap["load_scales"].append((ld, ld.GetAttribute("scale_factor")))
+        except Exception:
+            pass
+
+        study_case = None
+        try:
+            study_case = app.GetActiveStudyCase()
+        except Exception:
+            pass
+
+        # Find user's original non-GIAT IntEvt folder and ElmRes object as safe fallbacks
+        orig_evt_fallback = None
+        orig_res_fallback = None
+        if study_case:
+            try:
+                for ef in (study_case.GetContents("*.IntEvt") or []):
+                    if (ef.GetAttribute("loc_name") or "") != "GIAT_Temp_Events":
+                        orig_evt_fallback = ef
+                        break
+            except Exception:
+                pass
+            try:
+                for rf in (study_case.GetContents("*.ElmRes") or []):
+                    if (rf.GetAttribute("loc_name") or "") != "GIAT_Dynamic_Results":
+                        orig_res_fallback = rf
+                        break
+            except Exception:
+                pass
+
+        for cmd_name, attr_list in (
+            ("ComInc", ("p_event", "p_resvar", "iopt_sim", "iopt_net", "iopt_show", "tstart", "dtgrd")),
+            ("ComSim", ("p_event", "p_resvar", "tstop")),
+            ("ComLdf", ("iopt_net",)),
+            ("ComShc", ("shcobj", "iopt_allbus", "iopt_shc", "iopt_mde", "iopt_asc")),
+        ):
+            try:
+                cmd = app.GetFromStudyCase(cmd_name)
+                if not cmd:
+                    continue
+                saved = {}
+                for attr in attr_list:
+                    if cmd.HasAttribute(attr):
+                        val = cmd.GetAttribute(attr)
+                        if attr == "p_event" and val is not None:
+                            try:
+                                if (val.GetAttribute("loc_name") or "") == "GIAT_Temp_Events":
+                                    val = orig_evt_fallback
+                            except Exception:
+                                pass
+                        elif attr == "p_resvar" and val is not None:
+                            try:
+                                if (val.GetAttribute("loc_name") or "") == "GIAT_Dynamic_Results":
+                                    val = orig_res_fallback
+                            except Exception:
+                                pass
+                        saved[attr] = val
+                snap["cmd_attrs"][cmd_name] = (cmd, saved)
+            except Exception:
+                pass
+
+        return snap
+
+    def restore_project_state(self, snapshot: Optional[Dict[str, Any]]) -> None:
+        """Restores the user's PowerFactory project state after a GIAT batch run."""
+        if not snapshot or not self.is_connected or not self.app:
+            return
+        app = self.app
+
+        # 1. Restore active operation scenario
+        try:
+            cur_scen = app.GetActiveScenario() if hasattr(app, "GetActiveScenario") else None
+            orig_scen = snapshot.get("active_scenario")
+            if cur_scen and cur_scen != orig_scen:
+                try:
+                    cur_scen.Deactivate()
+                except Exception:
+                    pass
+            if orig_scen:
+                try:
+                    orig_scen.Activate()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        # 2. Restore outserv flags on generators, transformers, and composite/DSL models
+        for obj, orig_val in snapshot.get("outserv", []):
+            try:
+                obj.SetAttribute("outserv", orig_val)
+            except Exception:
+                pass
+
+        # 3. Restore load scale_factor
+        for ld, orig_scale in snapshot.get("load_scales", []):
+            try:
+                ld.SetAttribute("scale_factor", orig_scale)
+            except Exception:
+                pass
+
+        # 4. Restore ComInc / ComSim pointers (p_event, p_resvar, tstop, etc.) and clean GIAT_Temp_Events
+        for _, (cmd, saved_attrs) in snapshot.get("cmd_attrs", {}).items():
+            for attr, orig_val in saved_attrs.items():
+                try:
+                    cmd.SetAttribute(attr, orig_val)
+                except Exception:
+                    pass
+
+        try:
+            sc = app.GetActiveStudyCase()
+            if sc:
+                for ef in (sc.GetContents("GIAT_Temp_Events.IntEvt") or []):
+                    try:
+                        ef.Delete()
+                    except Exception:
+                        pass
+                for rf in (sc.GetContents("GIAT_Dynamic_Results.ElmRes") or []):
+                    try:
+                        rf.Delete()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        try:
+            proj = app.GetActiveProject()
+            if proj and hasattr(proj, "WriteChangesToDb"):
+                proj.WriteChangesToDb()
+        except Exception:
+            pass

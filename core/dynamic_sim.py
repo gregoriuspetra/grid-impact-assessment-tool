@@ -9,6 +9,7 @@ and extracts 100% genuine PowerFactory time-domain trajectories.
 import os
 import io
 import csv
+import re
 import logging
 import datetime
 import numpy as np
@@ -19,6 +20,7 @@ from core.steady_state import (
     is_low_load_scenario,
     parse_smr_names,
     is_smr_generator_name,
+    find_best_named_object,
     clear_pf_output,
     extract_pf_output_errors,
 )
@@ -35,11 +37,11 @@ def find_transient_nadir(
     k: int = 3
 ) -> Tuple[int, float, float]:
     """
-    Finds the first real post-disturbance transient turning point (nadir/peak):
+    Finds the downward post-disturbance transient Frequency Nadir (minimum frequency):
       - Starts at t >= 1.00 s for Gen/SMR/Load trips, or t >= 1.00 + clearing_time (e.g. 1.12 s) for Line faults.
-      - Requires k-sample persistence (~30 ms) and meaningful deviation from pre-event f0
+      - Requires k-sample persistence (~30 ms) and meaningful downward deviation from pre-event f0
         so 1-step switching spikes and pre-fault ripples are ignored.
-      - Falls back to the post-event transient window min/max if frequency collapses monotonically.
+      - Falls back to the post-event transient window minimum if frequency collapses monotonically.
     Returns (global_idx, t_nadir, f_nadir).
     """
     t = np.asarray(t_arr, dtype=float)
@@ -48,15 +50,12 @@ def find_transient_nadir(
         return 0, 0.0, 50.0
 
     evt_low = str(event_type or "").lower()
-    is_rise = "load" in evt_low
     is_line = "line" in evt_low
     t_start = 1.0 + (float(fault_clearing_time_ms) / 1000.0 if is_line else 0.0)
 
-    # Pre-event reference frequency
     pre_mask = t < 1.0
     f0 = float(np.median(f[pre_mask])) if np.any(pre_mask) else float(f[0])
 
-    # Slice post-event transient window [t_start, min(t[-1], t_window_end)]
     t_end = min(float(t[-1]), max(t_start + 0.5, float(t_window_end)))
     win_idx = np.where((t >= t_start) & (t <= t_end))[0]
     if len(win_idx) == 0:
@@ -65,26 +64,78 @@ def find_transient_nadir(
         win_idx = np.arange(len(t))
 
     f_win = f[win_idx]
-    max_dev = float(np.max(f_win) - f0) if is_rise else float(f0 - np.min(f_win))
-    min_req_dev = max(0.01, 0.25 * max_dev)
+    max_drop = float(f0 - np.min(f_win))
+    min_req_dev = max(0.01, 0.25 * max_drop)
 
-    # Search for first local extremum with k-sample persistence
-    if len(win_idx) > 2 * k:
+    if max_drop >= 0.01 and len(win_idx) > 2 * k:
         for pos in range(k, len(win_idx) - k):
             val = f_win[pos]
             neighborhood = f_win[pos - k : pos + k + 1]
-            if is_rise:
-                if val >= np.max(neighborhood) and (val - f0) >= min_req_dev:
-                    g_idx = int(win_idx[pos])
-                    return g_idx, float(t[g_idx]), float(f[g_idx])
-            else:
-                if val <= np.min(neighborhood) and (f0 - val) >= min_req_dev:
-                    g_idx = int(win_idx[pos])
-                    return g_idx, float(t[g_idx]), float(f[g_idx])
+            if val <= np.min(neighborhood) and (f0 - val) >= min_req_dev:
+                g_idx = int(win_idx[pos])
+                return g_idx, float(t[g_idx]), float(f[g_idx])
 
-    # Fallback: monotonic collapse or short array -> worst point in post-event transient window
-    best_pos = int(np.argmax(f_win)) if is_rise else int(np.argmin(f_win))
+    best_pos = int(np.argmin(f_win))
     g_idx = int(win_idx[best_pos])
+    if float(f[g_idx]) > f0 and np.any(pre_mask):
+        pre_idx = np.where(pre_mask)[0]
+        p_idx = int(pre_idx[-1])
+        return p_idx, float(t[p_idx]), float(f0)
+    return g_idx, float(t[g_idx]), float(f[g_idx])
+
+
+def find_transient_peak(
+    t_arr,
+    f_arr,
+    event_type: str = "",
+    fault_clearing_time_ms: float = 120.0,
+    t_window_end: float = 15.0,
+    k: int = 3
+) -> Tuple[int, float, float]:
+    """
+    Finds the upward post-disturbance transient Frequency Peak / Zenith (maximum frequency):
+      - Starts at t >= 1.00 s for Gen/SMR/Load trips, or t >= 1.00 + clearing_time (e.g. 1.12 s) for Line faults.
+      - Requires k-sample persistence (~30 ms) and meaningful upward deviation from pre-event f0.
+      - Falls back to the post-event transient window maximum.
+    Returns (global_idx, t_peak, f_peak).
+    """
+    t = np.asarray(t_arr, dtype=float)
+    f = np.asarray(f_arr, dtype=float)
+    if len(t) == 0 or len(f) == 0:
+        return 0, 0.0, 50.0
+
+    evt_low = str(event_type or "").lower()
+    is_line = "line" in evt_low
+    t_start = 1.0 + (float(fault_clearing_time_ms) / 1000.0 if is_line else 0.0)
+
+    pre_mask = t < 1.0
+    f0 = float(np.median(f[pre_mask])) if np.any(pre_mask) else float(f[0])
+
+    t_end = min(float(t[-1]), max(t_start + 0.5, float(t_window_end)))
+    win_idx = np.where((t >= t_start) & (t <= t_end))[0]
+    if len(win_idx) == 0:
+        win_idx = np.where(t >= 1.0)[0]
+    if len(win_idx) == 0:
+        win_idx = np.arange(len(t))
+
+    f_win = f[win_idx]
+    max_rise = float(np.max(f_win) - f0)
+    min_req_dev = max(0.01, 0.25 * max_rise)
+
+    if max_rise >= 0.01 and len(win_idx) > 2 * k:
+        for pos in range(k, len(win_idx) - k):
+            val = f_win[pos]
+            neighborhood = f_win[pos - k : pos + k + 1]
+            if val >= np.max(neighborhood) and (val - f0) >= min_req_dev:
+                g_idx = int(win_idx[pos])
+                return g_idx, float(t[g_idx]), float(f[g_idx])
+
+    best_pos = int(np.argmax(f_win))
+    g_idx = int(win_idx[best_pos])
+    if float(f[g_idx]) < f0 and np.any(pre_mask):
+        pre_idx = np.where(pre_mask)[0]
+        p_idx = int(pre_idx[-1])
+        return p_idx, float(t[p_idx]), float(f0)
     return g_idx, float(t[g_idx]), float(f[g_idx])
 
 
@@ -151,25 +202,18 @@ class DynamicSimEngine:
             if not target_name or target_name.startswith("[None"):
                 return False
 
-            for f_name in ["scen", "scheme", "study", "var"]:
-                folder = app.GetProjectFolder(f_name)
-                if folder:
-                    for ext in ["*.IntScenario", "*.SetSchm", "*.IntScheme"]:
-                        objs = folder.GetContents(ext, 1) or []
-                        for s in objs:
-                            s_name = safe_get_attr(s, "loc_name", "")
-                            if s_name and (
-                                s_name.lower() == target_name.lower()
-                                or target_name.lower() in s_name.lower()
-                                or s_name.lower() in target_name.lower()
-                            ):
-                                try:
-                                    if active_scen:
-                                        active_scen.Deactivate()
-                                    if s.Activate() == 0:
-                                        return True
-                                except Exception:
-                                    pass
+            folder = app.GetProjectFolder("scen")
+            if folder:
+                objs = folder.GetContents("*.IntScenario", 1) or []
+                matched_s = find_best_named_object(objs, target_name, lambda x: safe_get_attr(x, "loc_name", ""))
+                if matched_s is not None:
+                    try:
+                        if active_scen:
+                            active_scen.Deactivate()
+                        if matched_s.Activate() == 0:
+                            return True
+                    except Exception:
+                        pass
         except Exception as e:
             logger.warning(f"Error during dynamic scheme activation: {e}")
         return False
@@ -227,7 +271,15 @@ class DynamicSimEngine:
                     except Exception:
                         pass
                 if smr_lv_terms:
-                    for tr in (app.GetCalcRelevantObjects("*.ElmTr2") or []):
+                    all_trs = list(app.GetCalcRelevantObjects("*.ElmTr2") or [])
+                    if proj_cur:
+                        seen_tr_fn = {t.GetFullName() for t in all_trs if hasattr(t, "GetFullName")}
+                        for tr_ex in (proj_cur.GetContents("*.ElmTr2", 1) or []):
+                            fn = tr_ex.GetFullName()
+                            if "IntTemplate" not in fn and fn not in seen_tr_fn:
+                                seen_tr_fn.add(fn)
+                                all_trs.append(tr_ex)
+                    for tr in all_trs:
                         try:
                             d_tr = safe_get_attr(tr, "desc", [])
                             if any("GIAT_SMR_TEMPLATE" in str(x) for x in (d_tr if isinstance(d_tr, (list, tuple)) else [d_tr])):
@@ -237,7 +289,15 @@ class DynamicSimEngine:
                                     tr.SetAttribute("outserv", 0 if with_smr else 1)
                         except Exception:
                             pass
-                for comp in (app.GetCalcRelevantObjects("*.ElmComp") or []):
+                all_comps = list(app.GetCalcRelevantObjects("*.ElmComp") or [])
+                if proj_cur:
+                    seen_cp_fn = {c.GetFullName() for c in all_comps if hasattr(c, "GetFullName")}
+                    for cp_ex in (proj_cur.GetContents("*.ElmComp", 1) or []):
+                        fn = cp_ex.GetFullName()
+                        if "IntTemplate" not in fn and fn not in seen_cp_fn:
+                            seen_cp_fn.add(fn)
+                            all_comps.append(cp_ex)
+                for comp in all_comps:
                     try:
                         pelm = safe_get_attr(comp, "pelm", []) or []
                         if any(p in toggled_smr_gens for p in pelm):
@@ -262,8 +322,15 @@ class DynamicSimEngine:
         except Exception as e:
             logger.warning(f"Error applying dynamic scenario state: {e}")
 
+    GIAT_TEMP_EVT_NAME = "GIAT_Temp_Events"
+
     def _get_or_create_evt_folder(self, app):
-        """Finds or creates the IntEvt (Simulation Events) folder in the active study case."""
+        """
+        Finds or creates an ISOLATED temporary IntEvt folder ('GIAT_Temp_Events') in the active
+        study case so GIAT never modifies or deletes the user's existing dynamic events.
+        Saves the original ComInc/ComSim p_event references in self._orig_cmd_events for restoration.
+        """
+        self._orig_cmd_events = {}
         study_case = app.GetActiveStudyCase()
         if not study_case:
             study_folder = app.GetProjectFolder("study")
@@ -276,18 +343,38 @@ class DynamicSimEngine:
         if not study_case:
             return None
 
-        evt_folder = app.GetFromStudyCase("IntEvt")
-        if not evt_folder:
-            evts = study_case.GetContents("*.IntEvt")
-            if evts:
-                evt_folder = evts[0]
-            else:
-                try:
-                    evt_folder = study_case.CreateObject("IntEvt", "Events")
-                except Exception as ex:
-                    logger.debug(f"Could not create IntEvt folder: {ex}")
+        # Snapshot original p_event pointers before switching to GIAT_Temp_Events
+        user_orig_evt = None
+        try:
+            for ef in (study_case.GetContents("*.IntEvt") or []):
+                if safe_get_attr(ef, "loc_name", "") != self.GIAT_TEMP_EVT_NAME:
+                    user_orig_evt = ef
+                    break
+        except Exception:
+            pass
 
-        # Explicitly bind event folder to ComInc and ComSim commands
+        for cmd_name in ["ComInc", "ComSim"]:
+            cmd = app.GetFromStudyCase(cmd_name)
+            if cmd:
+                for attr in ["p_event", "pEvent", "p_events", "events"]:
+                    if hasattr(cmd, "HasAttribute") and cmd.HasAttribute(attr):
+                        cur_ev = safe_get_attr(cmd, attr, None)
+                        if cur_ev is not None and safe_get_attr(cur_ev, "loc_name", "") == self.GIAT_TEMP_EVT_NAME:
+                            cur_ev = user_orig_evt
+                        self._orig_cmd_events[cmd_name] = (cmd, attr, cur_ev if cur_ev is not None else user_orig_evt)
+                        break
+
+        evt_folder = None
+        try:
+            existing_temp = study_case.GetContents(f"{self.GIAT_TEMP_EVT_NAME}.IntEvt") or []
+            if existing_temp:
+                evt_folder = existing_temp[0]
+            else:
+                evt_folder = study_case.CreateObject("IntEvt", self.GIAT_TEMP_EVT_NAME)
+        except Exception as ex:
+            logger.debug(f"Could not create isolated {self.GIAT_TEMP_EVT_NAME} IntEvt folder: {ex}")
+
+        # Explicitly bind isolated GIAT_Temp_Events folder to ComInc and ComSim commands
         for cmd_name in ["ComInc", "ComSim"]:
             cmd = app.GetFromStudyCase(cmd_name)
             if cmd and evt_folder:
@@ -298,6 +385,23 @@ class DynamicSimEngine:
                         pass
 
         return evt_folder
+
+    def _restore_user_evt_folder(self, evt_folder):
+        """Clears GIAT_Temp_Events and restores ComInc/ComSim p_event back to the user's original IntEvt folder."""
+        orig_map = getattr(self, "_orig_cmd_events", None) or {}
+        for _, (cmd, attr, orig_ev) in orig_map.items():
+            try:
+                cmd.SetAttribute(attr, orig_ev)
+            except Exception:
+                pass
+        self._orig_cmd_events = {}
+
+        if evt_folder and safe_get_attr(evt_folder, "loc_name", "") == self.GIAT_TEMP_EVT_NAME:
+            self._clear_events(evt_folder)
+            try:
+                evt_folder.Delete()
+            except Exception:
+                pass
 
     def _clear_events(self, evt_folder):
         """Clears or disables previous transient events to ensure a clean simulation."""
@@ -319,19 +423,15 @@ class DynamicSimEngine:
             logger.debug(f"Event cleanup notice: {ex}")
 
     def _find_element(self, app, class_name: str, target_name: Optional[str]):
-        """Finds a calculation-relevant element matching target name or pattern."""
+        """Finds a calculation-relevant element matching target name using strict multi-pass priority."""
         elems = app.GetCalcRelevantObjects(f"*.{class_name}") or []
         if not elems:
             return None
         if not target_name:
             return elems[0]
 
-        t_clean = target_name.strip().lower()
-        for el in elems:
-            nm = safe_get_attr(el, "loc_name", "").strip().lower()
-            if nm == t_clean or t_clean in nm or nm in t_clean:
-                return el
-        return elems[0]
+        matched = find_best_named_object(elems, target_name, lambda el: safe_get_attr(el, "loc_name", ""))
+        return matched if matched is not None else elems[0]
 
     def _get_connected_bus(self, elem: Any) -> Optional[Any]:
         """
@@ -407,156 +507,6 @@ class DynamicSimEngine:
             logger.debug(f"Transformer grid bus resolution note: {ex}")
 
         return local_bus
-
-    def _ensure_rms_readiness(self, app) -> None:
-        """
-        Inspects all in-service synchronous generators (ElmSym) and their types (TypSym)
-        to ensure valid RMS dynamic parameters (inertia, transient/subtransient reactances,
-        and time constants) are present before ComInc.Execute() is called.
-        """
-        try:
-            gens = app.GetCalcRelevantObjects("*.ElmSym") or []
-            if not gens:
-                return
-
-            # Find a donor TypSym with valid RMS parameters in case a new generator (e.g. SMR) lacks one
-            donor_type = None
-            for g in gens:
-                if safe_get_attr(g, "outserv", 0) == 1:
-                    continue
-                t_obj = safe_get_attr(g, "typ_id", None)
-                if t_obj:
-                    xd = float(safe_get_attr(t_obj, "xd", 0.0) or 0.0)
-                    xds = float(safe_get_attr(t_obj, "xds", 0.0) or 0.0)
-                    if xd > 0.0 and xds > 0.0:
-                        donor_type = t_obj
-                        break
-
-            for g in gens:
-                if safe_get_attr(g, "outserv", 0) == 1:
-                    continue
-                g_name = safe_get_attr(g, "loc_name", "Generator")
-                t_obj = safe_get_attr(g, "typ_id", None)
-
-                if not t_obj and donor_type:
-                    try:
-                        g.SetAttribute("typ_id", donor_type)
-                        t_obj = donor_type
-                        logger.info(f"Assigned valid TypSym '{safe_get_attr(donor_type, 'loc_name', '')}' to generator '{g_name}' for RMS simulation.")
-                    except Exception:
-                        pass
-
-                if not t_obj:
-                    continue
-
-                t_name = safe_get_attr(t_obj, "loc_name", "TypSym")
-                repaired_fields = []
-
-                # 1. Inertia / Acceleration time constant (tag or h)
-                tag = float(safe_get_attr(t_obj, "tag", 0.0) or 0.0)
-                h_val = float(safe_get_attr(t_obj, "h", 0.0) or 0.0)
-                if tag <= 0.0 and h_val <= 0.0:
-                    for attr, val in [("tag", 8.0), ("h", 4.0)]:
-                        try:
-                            t_obj.SetAttribute(attr, val)
-                            repaired_fields.append(f"{attr}={val}")
-                            break
-                        except Exception:
-                            pass
-
-                # 2. Leakage, Subtransient, Transient, and Synchronous Reactances (xl < xdss <= xds <= xd)
-                xl = float(safe_get_attr(t_obj, "xl", 0.0) or 0.0)
-                xdss = float(safe_get_attr(t_obj, "xdss", 0.0) or 0.0)
-                xds = float(safe_get_attr(t_obj, "xds", 0.0) or 0.0)
-                xd = float(safe_get_attr(t_obj, "xd", 0.0) or 0.0)
-
-                if xd <= 0.0:
-                    xd = 1.80
-                    try:
-                        t_obj.SetAttribute("xd", xd)
-                        repaired_fields.append("xd=1.80")
-                    except Exception:
-                        pass
-                if xds <= 0.0 or xds > xd:
-                    xds = min(0.30, xd * 0.5)
-                    try:
-                        t_obj.SetAttribute("xds", xds)
-                        repaired_fields.append(f"xds={xds:.2f}")
-                    except Exception:
-                        pass
-                if xdss <= 0.0 or xdss > xds:
-                    xdss = min(0.20, xds * 0.8)
-                    try:
-                        t_obj.SetAttribute("xdss", xdss)
-                        repaired_fields.append(f"xdss={xdss:.2f}")
-                    except Exception:
-                        pass
-                if xl <= 0.0 or xl >= xdss:
-                    xl = round(xdss * 0.5, 3)
-                    try:
-                        t_obj.SetAttribute("xl", xl)
-                        repaired_fields.append(f"xl={xl:.3f}")
-                    except Exception:
-                        pass
-
-                # Q-axis reactances (xl < xqss <= xqs <= xq)
-                xq = float(safe_get_attr(t_obj, "xq", 0.0) or 0.0)
-                xqs = float(safe_get_attr(t_obj, "xqs", 0.0) or 0.0)
-                xqss = float(safe_get_attr(t_obj, "xqss", 0.0) or 0.0)
-                if xq <= 0.0:
-                    xq = max(xd * 0.9, xdss * 1.5)
-                    try:
-                        t_obj.SetAttribute("xq", xq)
-                        repaired_fields.append(f"xq={xq:.2f}")
-                    except Exception:
-                        pass
-                if xqss <= 0.0 or xqss > xq:
-                    xqss = xdss
-                    try:
-                        t_obj.SetAttribute("xqss", xqss)
-                        repaired_fields.append(f"xqss={xqss:.2f}")
-                    except Exception:
-                        pass
-                if xqs > 0.0 and (xqs < xqss or xqs > xq):
-                    xqs = min(max(xds * 1.2, xqss * 1.2), xq)
-                    try:
-                        t_obj.SetAttribute("xqs", xqs)
-                        repaired_fields.append(f"xqs={xqs:.2f}")
-                    except Exception:
-                        pass
-
-                # 3. Transient & Subtransient Time Constants (td0s / tds, td0ss / tdss, tq0ss / tqss)
-                td0s = float(safe_get_attr(t_obj, "td0s", 0.0) or safe_get_attr(t_obj, "tds", 0.0) or 0.0)
-                if td0s <= 0.0:
-                    for attr in ["td0s", "tds"]:
-                        try:
-                            t_obj.SetAttribute(attr, 5.0)
-                            repaired_fields.append(f"{attr}=5.0")
-                        except Exception:
-                            pass
-
-                td0ss = float(safe_get_attr(t_obj, "td0ss", 0.0) or safe_get_attr(t_obj, "tdss", 0.0) or 0.0)
-                if td0ss <= 0.0:
-                    for attr in ["td0ss", "tdss"]:
-                        try:
-                            t_obj.SetAttribute(attr, 0.04)
-                            repaired_fields.append(f"{attr}=0.04")
-                        except Exception:
-                            pass
-
-                tq0ss = float(safe_get_attr(t_obj, "tq0ss", 0.0) or safe_get_attr(t_obj, "tqss", 0.0) or 0.0)
-                if tq0ss <= 0.0:
-                    for attr in ["tq0ss", "tqss"]:
-                        try:
-                            t_obj.SetAttribute(attr, 0.04)
-                            repaired_fields.append(f"{attr}=0.04")
-                        except Exception:
-                            pass
-
-                if repaired_fields:
-                    logger.info(f"Auto-configured RMS parameters on TypSym '{t_name}' for '{g_name}': {', '.join(repaired_fields)}")
-        except Exception as ex:
-            logger.debug(f"RMS readiness check note: {ex}")
 
     def _bind_switch_event_target(self, evt_sw, elem_obj) -> None:
         """
@@ -678,15 +628,8 @@ class DynamicSimEngine:
 
         for tok in tokens:
             t_low = tok.lower()
-            # 1. Exact or substring match on Substation Bus name
-            matched_bus_key = None
-            if t_low in loads_by_hv_bus:
-                matched_bus_key = t_low
-            else:
-                for b_key in loads_by_hv_bus.keys():
-                    if t_low == b_key or t_low in b_key or b_key in t_low:
-                        matched_bus_key = b_key
-                        break
+            # 1. Exact, token-boundary, or substring match on Substation Bus name
+            matched_bus_key = find_best_named_object(list(loads_by_hv_bus.keys()), tok, lambda k: k)
 
             if matched_bus_key is not None:
                 b_obj = bus_obj_by_hv_name.get(matched_bus_key) or bus_by_name.get(matched_bus_key)
@@ -1028,22 +971,49 @@ class DynamicSimEngine:
             return "m:P:bushv", "m:Q:bushv", "bushv"
         return "m:P:bus1", "m:Q:bus1", "bus1"
 
-    def _setup_res_variables(self, app, monitored_elements: List[Any], monitored_bus: Any = None) -> Optional[Any]:
+    def _setup_res_variables(
+        self,
+        app,
+        monitored_elements: List[Any],
+        monitored_bus: Any = None,
+        reset_existing: bool = False,
+    ) -> Optional[Any]:
         """Configures ElmRes result file to record key dynamic variables (including direct Hz, kV, and exact bus-side P/Q channels)."""
         study_case = app.GetActiveStudyCase()
         if not study_case:
             return None
 
-        res = app.GetFromStudyCase("ElmRes")
+        res = None
+        try:
+            giat_res_list = study_case.GetContents("GIAT_Dynamic_Results.ElmRes") or []
+            if giat_res_list:
+                res = giat_res_list[0]
+                if reset_existing:
+                    # Clear previous scenario's IntMon channel definitions so GIAT_Dynamic_Results stays clean
+                    try:
+                        if hasattr(res, "Clear"):
+                            res.Clear()
+                    except Exception:
+                        pass
+                    try:
+                        for mon_old in (res.GetContents("*.IntMon") or []):
+                            try:
+                                mon_old.Delete()
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+            else:
+                res = study_case.CreateObject("ElmRes", "GIAT_Dynamic_Results")
+        except Exception as ex:
+            logger.debug(f"ElmRes create note: {ex}")
+
+        if not res:
+            res = app.GetFromStudyCase("ElmRes")
         if not res:
             res_list = study_case.GetContents("*.ElmRes")
             if res_list:
                 res = res_list[0]
-            else:
-                try:
-                    res = study_case.CreateObject("ElmRes", "Dynamic_Results")
-                except Exception as ex:
-                    logger.debug(f"ElmRes create note: {ex}")
 
         if not res:
             return None
@@ -1226,16 +1196,22 @@ class DynamicSimEngine:
             all_speed_candidates = freq_hz_candidates + speed_pu_candidates
             all_volt_candidates = volt_kv_candidates + volt_pu_candidates
 
-            # Precision element-name filtering (exact element match first, then substring match):
+            # Precision element-name filtering (exact element match -> token boundary -> substring fallback):
             def match_elem_col(candidates: List[int], target_name_str: Optional[str]) -> int:
                 if not target_name_str or not candidates:
                     return -1
                 t_low = target_name_str.lower().strip()
+                t_base = re.sub(r"\s*\(\d+(?:\.\d+)?\s*kv\)\s*$", "", t_low, flags=re.IGNORECASE).strip()
                 # 1. Exact match on element header row
                 for c in candidates:
-                    if elem_headers[c] == t_low:
+                    if elem_headers[c] == t_low or (t_base and elem_headers[c] == t_base):
                         return c
-                # 2. Substring match on element header or merged header
+                # 2. Token-boundary match (prevents 'g 1' or 'bus 1' matching 'g 10' or 'bus 12')
+                pat_tok = re.compile(rf"(?<![a-z0-9]){re.escape(t_base or t_low)}(?![a-z0-9])")
+                for c in candidates:
+                    if pat_tok.search(elem_headers[c]) or pat_tok.search(merged_headers[c]):
+                        return c
+                # 3. Substring fallback
                 for c in candidates:
                     if t_low in elem_headers[c] or t_low in merged_headers[c]:
                         return c
@@ -1257,10 +1233,10 @@ class DynamicSimEngine:
                 if speed_pu_col == -1:
                     speed_pu_col = match_elem_col(speed_pu_candidates, target_gen_name)
 
-            if freq_hz_col == -1 and freq_hz_candidates:
-                freq_hz_col = freq_hz_candidates[0]
-            if speed_pu_col == -1 and speed_pu_candidates:
-                speed_pu_col = speed_pu_candidates[0]
+                if freq_hz_col == -1 and freq_hz_candidates:
+                    freq_hz_col = freq_hz_candidates[0]
+                if speed_pu_col == -1 and speed_pu_candidates:
+                    speed_pu_col = speed_pu_candidates[0]
 
             speed_col = freq_hz_col if freq_hz_col != -1 else speed_pu_col
 
@@ -1276,10 +1252,10 @@ class DynamicSimEngine:
                 volt_kv_col = match_elem_col(volt_kv_candidates, target_bus_name)
                 volt_pu_col = match_elem_col(volt_pu_candidates, target_bus_name)
 
-            if volt_kv_col == -1 and volt_kv_candidates:
-                volt_kv_col = volt_kv_candidates[0]
-            if volt_pu_col == -1 and volt_pu_candidates:
-                volt_pu_col = volt_pu_candidates[0]
+                if volt_kv_col == -1 and volt_kv_candidates:
+                    volt_kv_col = volt_kv_candidates[0]
+                if volt_pu_col == -1 and volt_pu_candidates:
+                    volt_pu_col = volt_pu_candidates[0]
 
             # 3. Active & Reactive Power column selection:
             def col_has_signal(c_idx: int) -> bool:
@@ -1382,7 +1358,7 @@ class DynamicSimEngine:
                             f_val = round(raw_f * eff_nom_freq_hz, 3)
                         else:  # already in Hz (from m:fehz)
                             f_val = round(raw_f, 3)
-                    elif len(all_speed_candidates) > 1:
+                    elif not prefer_gen_channels and len(all_speed_candidates) > 1:
                         for alt_col in all_speed_candidates:
                             if alt_col < len(r):
                                 alt_raw = safe_float(r[alt_col], default=-1.0)
@@ -1394,7 +1370,7 @@ class DynamicSimEngine:
                 raw_v_kv = safe_float(r[volt_kv_col], default=-1.0) if (volt_kv_col != -1 and volt_kv_col < len(r)) else -1.0
                 raw_v_pu = safe_float(r[volt_pu_col], default=-1.0) if (volt_pu_col != -1 and volt_pu_col < len(r)) else -1.0
 
-                if raw_v_pu <= 0.0 and volt_pu_candidates:
+                if not prefer_gen_channels and raw_v_pu <= 0.0 and volt_pu_candidates:
                     for alt_col in volt_pu_candidates:
                         if alt_col < len(r):
                             alt_v = safe_float(r[alt_col], default=-1.0)
@@ -1480,9 +1456,16 @@ class DynamicSimEngine:
                 pass
 
         comres = app.GetFromStudyCase("ComRes")
+        created_temp_comres = False
         if not comres:
             try:
-                comres = app.CreateObject("ComRes", "Export_RMS_Results")
+                sc = app.GetActiveStudyCase()
+                if sc:
+                    comres = sc.CreateObject("ComRes", "GIAT_Temp_ComRes")
+                    created_temp_comres = bool(comres)
+                if not comres:
+                    comres = app.CreateObject("ComRes", "GIAT_Temp_ComRes")
+                    created_temp_comres = bool(comres)
             except Exception:
                 pass
 
@@ -1529,6 +1512,12 @@ class DynamicSimEngine:
                     return parsed
         except Exception as e:
             logger.debug(f"ComRes execution note: {e}")
+        finally:
+            if created_temp_comres and comres:
+                try:
+                    comres.Delete()
+                except Exception:
+                    pass
 
         return None
 
@@ -1540,18 +1529,37 @@ class DynamicSimEngine:
         target_elem,
         nominal_freq_hz: float = 50.0,
         nominal_voltage_kv: float = 150.0,
-        bus_connected_elems: Optional[List[Any]] = None
+        bus_connected_elems: Optional[List[Any]] = None,
+        prefer_gen_channels: bool = False,
     ) -> Optional[Dict[str, Any]]:
-        """Extracts data directly in memory from PowerFactory ElmRes object methods."""
+        """Extracts data directly in memory from PowerFactory ElmRes object methods (handles both scalar and (err, val) tuple returns)."""
         if not res:
             return None
+
+        def _unpack_pf_num(raw_ret, default_val: float = 0.0) -> float:
+            try:
+                if isinstance(raw_ret, (tuple, list)):
+                    if len(raw_ret) >= 2:
+                        if int(raw_ret[0]) != 0:
+                            return default_val
+                        v = float(raw_ret[1])
+                    elif len(raw_ret) == 1:
+                        v = float(raw_ret[0])
+                    else:
+                        return default_val
+                else:
+                    v = float(raw_ret)
+                return v if np.isfinite(v) else default_val
+            except Exception:
+                return default_val
 
         try:
             if hasattr(res, "Load"):
                 res.Load()
             n_rows = safe_get_attr(res, "GetNumberOfRows")
             if callable(n_rows):
-                n_rows = n_rows()
+                raw_nr = n_rows()
+                n_rows = int(raw_nr[1] if isinstance(raw_nr, (tuple, list)) and len(raw_nr) >= 2 else raw_nr)
             else:
                 n_rows = 0
 
@@ -1568,14 +1576,27 @@ class DynamicSimEngine:
             eff_nom_freq = float(nominal_freq_hz) if nominal_freq_hz and nominal_freq_hz > 10.0 else 50.0
             eff_nom_kv = float(nominal_voltage_kv) if nominal_voltage_kv and nominal_voltage_kv > 0.0 else 150.0
 
-            # Locate frequency columns (prefer direct Hz m:fehz on bus or gen, then p.u. m:fe / s:xspeed)
+            # Locate frequency columns (prefer target_gen first when prefer_gen_channels=True, else bus first)
             col_speed = -1
-            if pcc_bus and hasattr(res, "FindColumn"):
+            if prefer_gen_channels and target_gen and hasattr(res, "FindColumn"):
+                for var in ["m:fehz", "s:xspeed", "s:fe", "m:fe"]:
+                    try:
+                        c = res.FindColumn(target_gen, var)
+                        if isinstance(c, (tuple, list)):
+                            c = c[-1]
+                        if int(c) >= 0:
+                            col_speed = int(c)
+                            break
+                    except Exception:
+                        pass
+            if col_speed < 0 and pcc_bus and hasattr(res, "FindColumn"):
                 for var in ["m:fehz", "m:fe"]:
                     try:
                         c = res.FindColumn(pcc_bus, var)
-                        if c >= 0:
-                            col_speed = c
+                        if isinstance(c, (tuple, list)):
+                            c = c[-1]
+                        if int(c) >= 0:
+                            col_speed = int(c)
                             break
                     except Exception:
                         pass
@@ -1583,8 +1604,10 @@ class DynamicSimEngine:
                 for var in ["m:fehz", "s:xspeed", "s:fe", "m:fe"]:
                     try:
                         c = res.FindColumn(target_gen, var)
-                        if c >= 0:
-                            col_speed = c
+                        if isinstance(c, (tuple, list)):
+                            c = c[-1]
+                        if int(c) >= 0:
+                            col_speed = int(c)
                             break
                     except Exception:
                         pass
@@ -1592,38 +1615,54 @@ class DynamicSimEngine:
             # Locate voltage columns (both direct kV m:Ul and p.u. m:u)
             col_volt_kv = -1
             col_volt_pu = -1
-            if pcc_bus and hasattr(res, "FindColumn"):
-                for var in ["m:Ul", "m:Ul:bus1"]:
-                    try:
-                        c = res.FindColumn(pcc_bus, var)
-                        if c >= 0:
-                            col_volt_kv = c
-                            break
-                    except Exception:
-                        pass
-                for var in ["m:u", "m:u1"]:
-                    try:
-                        c = res.FindColumn(pcc_bus, var)
-                        if c >= 0:
-                            col_volt_pu = c
-                            break
-                    except Exception:
-                        pass
+            volt_search_objs = ([target_gen, pcc_bus] if prefer_gen_channels else [pcc_bus, target_gen])
+            if hasattr(res, "FindColumn"):
+                for v_obj in volt_search_objs:
+                    if not v_obj:
+                        continue
+                    if col_volt_kv < 0:
+                        for var in ["m:Ul", "m:Ul:bus1"]:
+                            try:
+                                c = res.FindColumn(v_obj, var)
+                                if isinstance(c, (tuple, list)):
+                                    c = c[-1]
+                                if int(c) >= 0:
+                                    col_volt_kv = int(c)
+                                    break
+                            except Exception:
+                                pass
+                    if col_volt_pu < 0:
+                        for var in ["m:u", "m:u:bus1", "m:u1"]:
+                            try:
+                                c = res.FindColumn(v_obj, var)
+                                if isinstance(c, (tuple, list)):
+                                    c = c[-1]
+                                if int(c) >= 0:
+                                    col_volt_pu = int(c)
+                                    break
+                            except Exception:
+                                pass
 
-            # Locate P & Q columns at monitored_bus (pcc_bus -> bus_connected_elems -> target_elem)
+            # Locate P & Q columns
             col_p = -1
             col_q = -1
             pq_candidate_objs = []
-            if pcc_bus:
-                pq_candidate_objs.append(pcc_bus)
-            if bus_connected_elems:
-                pq_candidate_objs.extend([e for e in bus_connected_elems if e])
-            if target_elem:
-                pq_candidate_objs.append(target_elem)
-            if target_gen:
+            if prefer_gen_channels and target_gen:
                 pq_candidate_objs.append(target_gen)
+            else:
+                if pcc_bus:
+                    pq_candidate_objs.append(pcc_bus)
+                if bus_connected_elems:
+                    pq_candidate_objs.extend([e for e in bus_connected_elems if e])
+                if target_elem:
+                    pq_candidate_objs.append(target_elem)
+                if target_gen:
+                    pq_candidate_objs.append(target_gen)
 
-            pq_measured_element = safe_get_attr(pcc_bus, "loc_name", "") if pcc_bus else ""
+            pq_measured_element = (
+                safe_get_attr(target_gen, "loc_name", "") if (prefer_gen_channels and target_gen)
+                else (safe_get_attr(pcc_bus, "loc_name", "") if pcc_bus else "")
+            )
             if hasattr(res, "FindColumn"):
                 for cand_obj in pq_candidate_objs:
                     p_side_var, q_side_var, b_side_lbl = self._get_bus_side_pq_vars(cand_obj, pcc_bus)
@@ -1633,7 +1672,10 @@ class DynamicSimEngine:
                         for var in p_var_list:
                             try:
                                 c = res.FindColumn(cand_obj, var)
-                                if c >= 0 and abs(float(res.GetValue(0, c))) > 1e-4:
+                                if isinstance(c, (tuple, list)):
+                                    c = c[-1]
+                                c = int(c)
+                                if c >= 0 and (prefer_gen_channels or abs(_unpack_pf_num(res.GetValue(0, c), 0.0)) > 1e-4):
                                     col_p = c
                                     c_name = safe_get_attr(cand_obj, "loc_name", "")
                                     side_str = f" ({b_side_lbl})" if b_side_lbl in var and b_side_lbl else ""
@@ -1645,7 +1687,10 @@ class DynamicSimEngine:
                         for var in q_var_list:
                             try:
                                 c = res.FindColumn(cand_obj, var)
-                                if c >= 0 and abs(float(res.GetValue(0, c))) > 1e-4:
+                                if isinstance(c, (tuple, list)):
+                                    c = c[-1]
+                                c = int(c)
+                                if c >= 0 and (prefer_gen_channels or abs(_unpack_pf_num(res.GetValue(0, c), 0.0)) > 1e-4):
                                     col_q = c
                                     break
                             except Exception:
@@ -1654,17 +1699,20 @@ class DynamicSimEngine:
                         break
 
             for r in range(n_rows):
-                t = float(res.GetTime(r))
+                t = _unpack_pf_num(res.GetTime(r), float(r) * 0.01)
                 t_vals.append(t)
 
                 if col_speed >= 0:
-                    val = float(res.GetValue(r, col_speed))
-                    f_vals.append(round(val * eff_nom_freq, 3) if val < 2.0 else round(val, 3))
+                    val = _unpack_pf_num(res.GetValue(r, col_speed), -1.0)
+                    if val > 0.0:
+                        f_vals.append(round(val * eff_nom_freq, 3) if val < 2.0 else round(val, 3))
+                    else:
+                        f_vals.append(eff_nom_freq)
                 else:
                     f_vals.append(eff_nom_freq)
 
-                v_kv_val = float(res.GetValue(r, col_volt_kv)) if col_volt_kv >= 0 else -1.0
-                v_pu_val = float(res.GetValue(r, col_volt_pu)) if col_volt_pu >= 0 else -1.0
+                v_kv_val = _unpack_pf_num(res.GetValue(r, col_volt_kv), -1.0) if col_volt_kv >= 0 else -1.0
+                v_pu_val = _unpack_pf_num(res.GetValue(r, col_volt_pu), -1.0) if col_volt_pu >= 0 else -1.0
 
                 if v_kv_val > 0.0 and v_pu_val > 0.0:
                     v_kv_vals.append(round(v_kv_val, 3))
@@ -1680,12 +1728,12 @@ class DynamicSimEngine:
                     v_kv_vals.append(round(eff_nom_kv, 3))
 
                 if col_p >= 0:
-                    p_vals.append(float(res.GetValue(r, col_p)))
+                    p_vals.append(round(_unpack_pf_num(res.GetValue(r, col_p), 0.0), 2))
                 else:
                     p_vals.append(0.0)
 
                 if col_q >= 0:
-                    q_vals.append(float(res.GetValue(r, col_q)))
+                    q_vals.append(round(_unpack_pf_num(res.GetValue(r, col_q), 0.0), 2))
                 else:
                     q_vals.append(0.0)
 
@@ -1789,6 +1837,12 @@ class DynamicSimEngine:
             event_type=event_type,
             fault_clearing_time_ms=fault_clearing_time_ms
         )
+        _, _, f_max = find_transient_peak(
+            t_vec,
+            freq_vec,
+            event_type=event_type,
+            fault_clearing_time_ms=fault_clearing_time_ms
+        )
 
         out_payload = {
             "event_type": event_type,
@@ -1803,6 +1857,7 @@ class DynamicSimEngine:
             "active_power_mw": p_vec.tolist(),
             "reactive_power_mvar": q_vec.tolist(),
             "freq_nadir_hz": round(f_nadir, 2),
+            "freq_max_hz": round(f_max, 2),
             "min_voltage_pu": round(v_min, 3),
             "min_voltage_kv": round(float(np.min(volt_kv_vec)), 2),
             "target_element": target_element_name or event_type,
@@ -1916,6 +1971,59 @@ class DynamicSimEngine:
         5. Extracts genuine PowerFactory time-series data (including dual-bus data for non-colocated N-2 line trips).
         """
         if self.connector and self.connector.is_connected and self.connector.app:
+            evt_folder = None
+            try:
+                return self._run_live_pf_rms_simulation(
+                    event_type=event_type,
+                    fault_clearing_time_ms=fault_clearing_time_ms,
+                    sim_duration_sec=sim_duration_sec,
+                    target_element_name=target_element_name,
+                    target_bus_name=target_bus_name,
+                    scenario_name=scenario_name,
+                    with_smr=with_smr,
+                    load_factor=load_factor,
+                    smr_name=smr_name,
+                    target_element_2_name=target_element_2_name,
+                )
+            finally:
+                evt_folder = getattr(self, "_active_temp_evt_folder", None)
+                if evt_folder is not None or getattr(self, "_orig_cmd_events", None):
+                    self._restore_user_evt_folder(evt_folder)
+                    self._active_temp_evt_folder = None
+
+        # Offline / Fallback ONLY when PowerFactory is disconnected (Grid Simulation Mode)
+        target_cap = 150.0
+        if target_element_name and "45" in target_element_name:
+            target_cap = 45.0
+        elif target_element_name and "52" in target_element_name:
+            target_cap = 52.0
+
+        fb_bus_name = target_bus_name or "PCC Bus"
+        return self._generate_physics_model(
+            event_type,
+            fault_clearing_time_ms,
+            sim_duration_sec,
+            with_smr,
+            load_factor,
+            target_cap,
+            target_element_name=target_element_name,
+            monitored_bus_name=fb_bus_name
+        )
+
+    def _run_live_pf_rms_simulation(
+        self,
+        event_type: str = "SMR Trip",
+        fault_clearing_time_ms: float = 120.0,
+        sim_duration_sec: float = 5.0,
+        target_element_name: Optional[str] = None,
+        target_bus_name: Optional[str] = None,
+        scenario_name: Optional[str] = None,
+        with_smr: bool = True,
+        load_factor: float = 1.0,
+        smr_name: Optional[str] = None,
+        target_element_2_name: Optional[str] = None
+    ) -> Dict[str, Any]:
+        if True:
             app = self.connector.app
             logger.info(f"Executing PowerFactory RMS Simulation: '{event_type}' on '{self.connector.active_project_name}'")
 
@@ -1940,6 +2048,7 @@ class DynamicSimEngine:
 
             # 2. Get IntEvt Folder & Inject Events
             evt_folder = self._get_or_create_evt_folder(app)
+            self._active_temp_evt_folder = evt_folder
             target_elem, evt_desc = self._create_contingency_events(
                 app,
                 evt_folder,
@@ -2015,7 +2124,7 @@ class DynamicSimEngine:
             bus_connected_elems = self._get_bus_connected_elements(app, monitored_bus, exclude_elem=target_elem, exclude_elem_2=target_elem_2)
             bus_connected_names = [safe_get_attr(e, "loc_name", "") for e in bus_connected_elems if e]
             monitored = [monitored_bus] + bus_connected_elems + [target_elem, target_gen]
-            res_obj = self._setup_res_variables(app, monitored, monitored_bus=monitored_bus)
+            res_obj = self._setup_res_variables(app, monitored, monitored_bus=monitored_bus, reset_existing=True)
 
             # Register all selected Load Substation Buses and their tripped loads/connected branches into ElmRes
             multi_load_bus_meta = []
@@ -2048,15 +2157,17 @@ class DynamicSimEngine:
                 monitored_2 = [monitored_bus_2] + bus_2_connected_elems + [target_elem_2]
                 self._setup_res_variables(app, monitored_2, monitored_bus=monitored_bus_2)
 
-            # Register ALL generators (ElmSym) and their connected terminal buses into ElmRes so the user can inspect any generator's f(t), V(t), P(t), Q(t)
+            # Register ALL in-service generators (ElmSym) and their connected terminal buses into ElmRes so the user can inspect any online generator's f(t), V(t), P(t), Q(t)
             all_gen_meta = []
             seen_gen_names = set()
             for g_obj in (app.GetCalcRelevantObjects("*.ElmSym") or []):
                 g_nm = safe_get_attr(g_obj, "loc_name", "")
                 if not g_nm or g_nm in seen_gen_names:
                     continue
-                seen_gen_names.add(g_nm)
                 g_outserv = int(safe_get_attr(g_obj, "outserv", 0) or 0) != 0
+                if g_outserv or (is_smr_generator_name(g_nm, smr_name) and not with_smr):
+                    continue
+                seen_gen_names.add(g_nm)
                 g_bus_obj = self._get_connected_bus(g_obj)
                 g_bus_nm = safe_get_attr(g_bus_obj, "loc_name", "") if g_bus_obj else ""
                 g_nom_kv = self._get_bus_nominal_kv(g_bus_obj) if g_bus_obj else nominal_voltage_kv
@@ -2080,7 +2191,7 @@ class DynamicSimEngine:
                 pass
 
             def _make_rms_error_payload(err_msg: str, err_code: int = 1) -> Dict[str, Any]:
-                self._clear_events(evt_folder)
+                self._restore_user_evt_folder(evt_folder)
                 return {
                     "sim_success": False,
                     "sim_error": err_msg,
@@ -2097,6 +2208,7 @@ class DynamicSimEngine:
                     "active_power_mw": [],
                     "reactive_power_mvar": [],
                     "freq_nadir_hz": 0.0,
+                    "freq_max_hz": 0.0,
                     "min_voltage_pu": 0.0,
                     "min_voltage_kv": 0.0,
                     "target_element": target_element_name or event_type,
@@ -2126,12 +2238,11 @@ class DynamicSimEngine:
                 except Exception as ex:
                     logger.debug(f"ComLdf execute note: {ex}")
 
-            # 4. ComInc (Initial Conditions) with Multi-Stage Auto-Recovery
+            # 4. ComInc (Initial Conditions) — Strictly preserve model dynamic parameters & controllers
             inc = app.GetFromStudyCase("ComInc")
             if not inc:
                 inc = app.CreateObject("ComInc", "Initial Conditions")
 
-            disabled_controllers = []
             ret_inc = 2
             if inc:
                 # In PowerFactory ComInc, iopt_sim is string "rms" and iopt_net is "sym"
@@ -2149,8 +2260,23 @@ class DynamicSimEngine:
                     except Exception:
                         pass
 
-                # Note: In PowerFactory ComInc, dtgrd is in milliseconds (10.0 ms = 0.01 s step size)
-                for attr, val in [("tstart", 0.0), ("dtgrd", 10.0), ("iopt_show", 0)]:
+                # Preserve existing ComInc step size (dtgrd) if already configured (> 0);
+                # otherwise set a 10 ms default using PowerFactory's active unit ("ms" -> 10.0, "s" -> 0.01).
+                try:
+                    cur_dt = float(safe_get_attr(inc, "dtgrd", 0.0) or 0.0)
+                    if cur_dt <= 0.0:
+                        dt_unit = ""
+                        try:
+                            if hasattr(inc, "GetAttributeUnit"):
+                                dt_unit = str(inc.GetAttributeUnit("dtgrd") or "").strip().lower()
+                        except Exception:
+                            dt_unit = ""
+                        default_dt = 0.01 if dt_unit in ("s", "sec", "second", "seconds") else 10.0
+                        inc.SetAttribute("dtgrd", default_dt)
+                except Exception:
+                    pass
+
+                for attr, val in [("tstart", 0.0), ("iopt_show", 0)]:
                     try:
                         inc.SetAttribute(attr, val)
                     except Exception:
@@ -2178,59 +2304,9 @@ class DynamicSimEngine:
                 except Exception as ex:
                     logger.debug(f"ComInc execute note: {ex}")
 
-                # Stage A Recovery: Only auto-repair missing TypSym RMS parameters & retry if native ComInc failed
-                if ret_inc >= 2:
-                    logger.info("ComInc returned code 2 on first pass; checking TypSym RMS readiness & retrying prior to event injection...")
-                    self._ensure_rms_readiness(app)
-                    self._clear_events(evt_folder)
-                    if ldf:
-                        try:
-                            ldf.Execute()
-                        except Exception:
-                            pass
-                    try:
-                        clear_pf_output(app)
-                        ret_inc = inc.Execute()
-                    except Exception:
-                        pass
-                    # Re-inject contingency events at t = 1.0s after ComInc
-                    self._create_contingency_events(
-                        app,
-                        evt_folder,
-                        event_type,
-                        target_element_name,
-                        fault_clearing_time_ms,
-                        target_element_2_name=target_element_2_name
-                    )
-
-                # Stage B Recovery: If ComInc still fails, temporarily isolate uninitialized Composite/DSL controllers (ElmComp/ElmDsl)
-                if ret_inc >= 2:
-                    try:
-                        comps = (app.GetCalcRelevantObjects("*.ElmComp") or []) + (app.GetCalcRelevantObjects("*.ElmDsl") or [])
-                        for comp in comps:
-                            if safe_get_attr(comp, "outserv", 0) == 0:
-                                try:
-                                    comp.SetAttribute("outserv", 1)
-                                    disabled_controllers.append(comp)
-                                except Exception:
-                                    pass
-                        if disabled_controllers:
-                            logger.info(f"Temporarily bypassed {len(disabled_controllers)} uninitialized composite/DSL controller(s) to allow machine RMS simulation.")
-                            if ldf:
-                                ldf.Execute()
-                            clear_pf_output(app)
-                            ret_inc = inc.Execute()
-                    except Exception as ex:
-                        logger.debug(f"Stage B controller recovery note: {ex}")
-
                 # In PowerFactory: code 0 or 1 = initialized, >=2 = fatal error
                 if ret_inc >= 2:
                     pf_err = extract_pf_output_errors(app, f"Initial conditions calculation failed (ComInc code {ret_inc}).")
-                    for comp in disabled_controllers:
-                        try:
-                            comp.SetAttribute("outserv", 0)
-                        except Exception:
-                            pass
                     full_err = f"PowerFactory Initial Conditions Failed (ComInc code {ret_inc}): {pf_err}"
                     logger.error(full_err)
                     return _make_rms_error_payload(full_err, ret_inc)
@@ -2254,23 +2330,11 @@ class DynamicSimEngine:
                     ret_sim = sim.Execute()
                     if ret_sim != 0:
                         pf_err = extract_pf_output_errors(app, f"RMS time-domain simulation failed (ComSim code {ret_sim}).")
-                        for comp in disabled_controllers:
-                            try:
-                                comp.SetAttribute("outserv", 0)
-                            except Exception:
-                                pass
                         full_err = f"PowerFactory RMS Simulation Failed (ComSim code {ret_sim}): {pf_err}"
                         logger.error(full_err)
                         return _make_rms_error_payload(full_err, ret_sim)
                 except Exception as ex:
                     logger.debug(f"ComSim execute note: {ex}")
-
-            # Restore any temporarily bypassed composite/DSL controllers
-            for comp in disabled_controllers:
-                try:
-                    comp.SetAttribute("outserv", 0)
-                except Exception:
-                    pass
 
             # 6. Extract Genuine Time-Series Results
             live_data = None
@@ -2410,7 +2474,8 @@ class DynamicSimEngine:
                                 g_obj_i,
                                 nominal_freq_hz=nominal_freq_hz,
                                 nominal_voltage_kv=g_kv_i,
-                                bus_connected_elems=[g_obj_i]
+                                bus_connected_elems=[g_obj_i],
+                                prefer_gen_channels=True,
                             )
                         if g_data_i and len(g_data_i.get("frequency_hz", [])) > 5:
                             generator_dynamics_map[g_nm_i] = {
@@ -2425,8 +2490,8 @@ class DynamicSimEngine:
                                 "reactive_power_mvar": g_data_i.get("reactive_power_mvar", []),
                             }
 
-            # Clean up events so project remains clean
-            self._clear_events(evt_folder)
+            # Clean up isolated GIAT_Temp_Events and restore user's original IntEvt on ComInc/ComSim
+            self._restore_user_evt_folder(evt_folder)
 
             if (
                 live_data 
@@ -2441,6 +2506,12 @@ class DynamicSimEngine:
                 eff_nom_freq = float(live_data.get("nominal_freq_hz", nominal_freq_hz))
                 eff_nom_kv = float(live_data.get("nominal_voltage_kv", nominal_voltage_kv))
                 _, _, f_nadir = find_transient_nadir(
+                    t_vec_live,
+                    f_vec,
+                    event_type=event_type,
+                    fault_clearing_time_ms=fault_clearing_time_ms
+                )
+                _, _, f_max = find_transient_peak(
                     t_vec_live,
                     f_vec,
                     event_type=event_type,
@@ -2464,6 +2535,7 @@ class DynamicSimEngine:
                     "active_power_mw": live_data.get("active_power_mw", []),
                     "reactive_power_mvar": live_data.get("reactive_power_mvar", []),
                     "freq_nadir_hz": round(f_nadir, 2),
+                    "freq_max_hz": round(f_max, 2),
                     "min_voltage_pu": round(v_min, 3),
                     "min_voltage_kv": round(v_min_kv, 2),
                     "target_element": target_element_name or event_type,
@@ -2479,12 +2551,16 @@ class DynamicSimEngine:
                     valid_multi = [b for b in multi_bus_series if len(b.get("frequency_hz", [])) == len(f_vec)]
                     if valid_multi:
                         ret_payload["multi_bus_series"] = valid_multi
-                        if "load" in event_type.lower():
-                            f_peak_all = max(
-                                find_transient_nadir(t_vec_live, b["frequency_hz"], event_type=event_type, fault_clearing_time_ms=fault_clearing_time_ms)[2]
-                                for b in valid_multi
-                            )
-                            ret_payload["freq_nadir_hz"] = round(f_peak_all, 2)
+                        f_nadir_all = min(
+                            find_transient_nadir(t_vec_live, b["frequency_hz"], event_type=event_type, fault_clearing_time_ms=fault_clearing_time_ms)[2]
+                            for b in valid_multi
+                        )
+                        f_max_all = max(
+                            find_transient_peak(t_vec_live, b["frequency_hz"], event_type=event_type, fault_clearing_time_ms=fault_clearing_time_ms)[2]
+                            for b in valid_multi
+                        )
+                        ret_payload["freq_nadir_hz"] = round(f_nadir_all, 2)
+                        ret_payload["freq_max_hz"] = round(f_max_all, 2)
                         v_min_pu_all = min(float(np.min(b["voltage_pu"])) for b in valid_multi)
                         v_min_kv_all = min(float(np.min(b["voltage_kv"])) for b in valid_multi)
                         ret_payload["min_voltage_pu"] = round(v_min_pu_all, 3)
@@ -2508,8 +2584,14 @@ class DynamicSimEngine:
                     ret_payload["active_power_2_mw"] = live_data_2.get("active_power_mw", [])
                     ret_payload["reactive_power_2_mvar"] = live_data_2.get("reactive_power_mvar", [])
                     ret_payload["pq_measured_element_2"] = live_data_2.get("pq_measured_element") or monitored_bus_2_name
-                    # Evaluate compliance against worst-case of both buses
+                    # Evaluate compliance against worst-case downward nadir and upward peak across both buses
                     _, _, f2_nadir = find_transient_nadir(
+                        t_vec_live,
+                        f2_vec,
+                        event_type=event_type,
+                        fault_clearing_time_ms=fault_clearing_time_ms
+                    )
+                    _, _, f2_max = find_transient_peak(
                         t_vec_live,
                         f2_vec,
                         event_type=event_type,
@@ -2518,6 +2600,7 @@ class DynamicSimEngine:
                     v2_min = float(np.min(v2_vec))
                     v2_min_kv = float(np.min(v2_kv_vec))
                     ret_payload["freq_nadir_hz"] = round(min(f_nadir, f2_nadir), 2)
+                    ret_payload["freq_max_hz"] = round(max(f_max, f2_max), 2)
                     ret_payload["min_voltage_pu"] = round(min(v_min, v2_min), 3)
                     ret_payload["min_voltage_kv"] = round(min(v_min_kv, v2_min_kv), 2)
 
@@ -2532,22 +2615,3 @@ class DynamicSimEngine:
                 "PowerFactory RMS simulation finished without producing valid ElmRes time-series channels.",
                 1,
             )
-
-        # Offline / Fallback ONLY when PowerFactory is disconnected (Grid Simulation Mode)
-        target_cap = 150.0
-        if target_element_name and "45" in target_element_name:
-            target_cap = 45.0
-        elif target_element_name and "52" in target_element_name:
-            target_cap = 52.0
-
-        fb_bus_name = target_bus_name or "PCC Bus"
-        return self._generate_physics_model(
-            event_type,
-            fault_clearing_time_ms,
-            sim_duration_sec,
-            with_smr,
-            load_factor,
-            target_cap,
-            target_element_name=target_element_name,
-            monitored_bus_name=fb_bus_name
-        )

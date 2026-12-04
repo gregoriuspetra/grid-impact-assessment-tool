@@ -43,9 +43,9 @@ class ReportPage(QScrollArea):
 
         self.lbl_pdf_info = QLabel(
             "The exported PDF report includes:\n"
-            "• Executive Summary Compliance Overview under ESDM No. 20/2020.\n"
-            "• Master 26-Scenario Compliance Matrix & Failure Rationales Table (Load Flow, Short Circuit, Dynamic N-1 & N-2).\n"
-            "• Embedded Visual Charts & Engineering Descriptions for Load Flow, Short Circuit, and Dynamic Stability."
+            "• Executive Summary & Compliance Overview under ESDM No. 20/2020.\n"
+            "• Statutory Technical Assessment Standards (>20 kV Voltage 0.90–1.05 p.u., Thermal Loading ≤100%, PCC SCR ≥3.0, Dynamic Frequency ±2% & Voltage Recovery).\n"
+            "• Master 26-Scenario Compliance Matrix & Failure Rationales Table (with non-compliant scenarios highlighted in red)."
         )
         self.lbl_pdf_info.setFont(QFont("Segoe UI", 10))
 
@@ -63,6 +63,22 @@ class ReportPage(QScrollArea):
         self.apply_styles()
 
     def export_pdf(self):
+        main_win = self.window()
+        batch_res = None
+        if hasattr(main_win, "dashboard_page") and main_win.dashboard_page.current_batch_results:
+            batch_res = main_win.dashboard_page.current_batch_results
+        elif hasattr(main_win, "scenario_page") and main_win.scenario_page.latest_batch_results:
+            batch_res = main_win.scenario_page.latest_batch_results
+
+        if not batch_res:
+            QMessageBox.warning(
+                self,
+                "No Assessment Results Available",
+                "⚠️ No simulation results are currently loaded.\n\n"
+                "Please execute the 26-Scenario Assessment in 'Step 2: Scenario Mapper' or load a saved run in 'Step 3: Visual Dashboard' before exporting the PDF report."
+            )
+            return
+
         save_path, _ = QFileDialog.getSaveFileName(
             self,
             "Save Grid Impact PDF Report",
@@ -73,19 +89,16 @@ class ReportPage(QScrollArea):
             return
 
         try:
-            summary = self.connector.get_summary()
-            hv_elements = self.connector.get_hv_grid_elements(min_voltage_kv=100.0)
-            
-            main_win = self.window()
-            if hasattr(main_win, "scenario_page") and main_win.scenario_page.latest_batch_results:
-                batch_res = main_win.scenario_page.latest_batch_results
-            elif hasattr(main_win, "dashboard_page"):
-                targets = main_win.dashboard_page.batch_runner.auto_detect_targets()
-                batch_res = main_win.dashboard_page.batch_runner.run_all_22_scenarios(targets)
+            is_hist = bool(hasattr(main_win, "dashboard_page") and getattr(main_win.dashboard_page, "is_history_load", False))
+            if is_hist:
+                assessment_data = dict(batch_res)
             else:
-                batch_res = {}
-
-            assessment_data = {**summary, **hv_elements, **batch_res}
+                summary = self.connector.get_summary()
+                hv_elements = self.connector.get_hv_grid_elements(min_voltage_kv=100.0)
+                if batch_res.get("project_name") and summary.get("project_name") and batch_res.get("project_name") != summary.get("project_name"):
+                    assessment_data = dict(batch_res)
+                else:
+                    assessment_data = {**summary, **hv_elements, **batch_res}
 
             pdf_path = GridImpactPDFGenerator.generate_pdf(save_path, assessment_data)
             QMessageBox.information(
