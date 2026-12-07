@@ -75,13 +75,22 @@ class PDFReportGenerator:
             sim_error_count = int(assessment_data.get("sim_error_count", 0))
             non_compliant_count = max(0, int(assessment_data.get("failed_count", 0)) - sim_error_count)
 
-        # Detect nominal network frequency from dynamic scenarios (50 Hz default, 60 Hz if detected)
-        nom_freq_hz = 50.0
+        # Detect nominal network frequency from Dynamic RMS scenarios first (50 Hz default, 60 Hz if detected)
+        nom_freq_hz = 0.0
         for sc in scenarios:
-            nf = sc.get("nominal_freq_hz")
-            if nf is not None and float(nf) > 0:
-                nom_freq_hz = float(nf)
-                break
+            if sc.get("category") == "Dynamic RMS" and sc.get("sim_success", True) is not False:
+                nf = sc.get("nominal_freq_hz")
+                if nf is not None and float(nf) > 0:
+                    nom_freq_hz = float(nf)
+                    break
+        if nom_freq_hz <= 0.0:
+            for sc in scenarios:
+                nf = sc.get("nominal_freq_hz")
+                if nf is not None and float(nf) > 0:
+                    nom_freq_hz = float(nf)
+                    break
+        if nom_freq_hz <= 0.0:
+            nom_freq_hz = 50.0
         min_f_lim = round(0.98 * nom_freq_hz, 2)
         max_f_lim = round(1.02 * nom_freq_hz, 2)
 

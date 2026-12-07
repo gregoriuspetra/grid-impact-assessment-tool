@@ -293,17 +293,21 @@ class GridImpactBatchRunner:
                 ith = float(res.get('thermal_current_ka', 0.0))
                 rx = float(res.get('rx_ratio', 0.0))
 
-                if sim_ok and ik > 0.0:
+                # Only compute offline IEC 60909 fallback values when NOT connected to live PowerFactory
+                if sim_ok and not res.get("is_live_pf", False) and ik > 0.0:
+                    eff_rx = rx if rx > 0.0 else 0.10
+                    kappa = 1.02 + 0.98 * np.exp(-3.0 * eff_rx)
                     if ip <= 0.0:
-                        eff_rx = rx if rx > 0.0 else 0.10
-                        kappa = 1.02 + 0.98 * np.exp(-3.0 * eff_rx)
                         ip = float(kappa * np.sqrt(2.0) * ik)
                     if ib <= 0.0:
                         ib = ik
                     if ith <= 0.0:
-                        ith = ik
+                        f_nom_sc = float(res.get("nominal_freq_hz", 50.0) or 50.0)
+                        term_sc = 2.0 * f_nom_sc * 1.0 * np.log(max(1.0001, kappa) - 1.0)
+                        m_sc = max(0.0, float((np.exp(2.0 * term_sc) - 1.0) / term_sc)) if term_sc != 0 else 0.0
+                        ith = float(ik * np.sqrt(m_sc + 1.0))
 
-                phi = res.get('phi_deg', round(float(np.degrees(np.arctan(1.0 / rx))), 1) if rx > 0 else (84.3 if sim_ok else 0.0))
+                phi = res.get('phi_deg', round(float(np.degrees(np.arctan(1.0 / rx))), 1) if rx > 0 else (84.3 if (sim_ok and not res.get("is_live_pf", False)) else 0.0))
                 res['short_circuit_power_mva'] = sk
                 res['short_circuit_current_ka'] = ik
                 res['peak_current_ka'] = ip

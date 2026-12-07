@@ -208,7 +208,8 @@ class MainWindow(QMainWindow):
             self.update_btn_style(btn, i == index)
 
         if index == 1:
-            self.scenario_page.refresh_element_mapping()
+            if not self.scenario_page.elements_loaded:
+                self.scenario_page.refresh_element_mapping()
         elif index == 2:
             self.dashboard_page.on_page_shown()
 

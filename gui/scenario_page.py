@@ -37,6 +37,11 @@ class MultiSelectSubstationCombo(QComboBox):
                 if item and (item.flags() & Qt.ItemIsUserCheckable):
                     new_state = Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked
                     item.setCheckState(new_state)
+                    if not any(
+                        self._model.item(i) and self._model.item(i).checkState() == Qt.Checked
+                        for i in range(self._model.rowCount())
+                    ) and self._model.rowCount() > 0:
+                        self._model.item(0).setCheckState(Qt.Checked)
                     self._update_display_text()
                     self.selectionChanged.emit()
                     return True
@@ -149,6 +154,11 @@ class MultiSelectGeneratorCombo(QComboBox):
                 if item and (item.flags() & Qt.ItemIsUserCheckable):
                     new_state = Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked
                     item.setCheckState(new_state)
+                    if not any(
+                        self._model.item(i) and self._model.item(i).checkState() == Qt.Checked
+                        for i in range(self._model.rowCount())
+                    ) and self._model.rowCount() > 0:
+                        self._model.item(0).setCheckState(Qt.Checked)
                     self._update_display_text()
                     self.selectionChanged.emit()
                     return True
@@ -243,9 +253,19 @@ class ScenarioPage(QScrollArea):
         map_layout = QVBoxLayout(self.card_mapper)
         map_layout.setSpacing(12)
 
+        mapper_hdr_row = QHBoxLayout()
         self.title_mapper = QLabel("1. Target Grid Element Mapper & Auto-Detection Status:")
         self.title_mapper.setFont(QFont("Segoe UI", 11, QFont.Bold))
-        map_layout.addWidget(self.title_mapper)
+        self.btn_rescan_grid = QPushButton("🔄 Re-Scan Grid Elements")
+        self.btn_rescan_grid.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        self.btn_rescan_grid.setMinimumHeight(30)
+        self.btn_rescan_grid.setCursor(Qt.PointingHandCursor)
+        self.btn_rescan_grid.setToolTip("Re-scan active PowerFactory project and reset mappings to auto-detected defaults")
+        self.btn_rescan_grid.clicked.connect(self.refresh_element_mapping)
+        mapper_hdr_row.addWidget(self.title_mapper)
+        mapper_hdr_row.addStretch()
+        mapper_hdr_row.addWidget(self.btn_rescan_grid)
+        map_layout.addLayout(mapper_hdr_row)
 
         # 1. SMR Status & Multi-Select Dropdown
         box_smr = QHBoxLayout()
@@ -795,6 +815,7 @@ class ScenarioPage(QScrollArea):
             self.spin_low_ratio.setStyleSheet(spin_style_dark)
             self.spin_sim_stop_time.setStyleSheet(spin_style_dark)
 
+            self.btn_rescan_grid.setStyleSheet("background-color: #334155; color: #F8FAFC; border: 1px solid #475569; border-radius: 6px; padding: 5px 12px;")
             self.btn_run_22.setStyleSheet("background-color: #0284C7; color: white; border: none; border-radius: 6px; padding: 10px;")
             self.lbl_status_log.setStyleSheet("color: #94A3B8;")
         else:
@@ -823,5 +844,6 @@ class ScenarioPage(QScrollArea):
             self.spin_low_ratio.setStyleSheet(spin_style_light)
             self.spin_sim_stop_time.setStyleSheet(spin_style_light)
 
+            self.btn_rescan_grid.setStyleSheet("background-color: #E2E8F0; color: #0F172A; border: 1px solid #CBD5E1; border-radius: 6px; padding: 5px 12px;")
             self.btn_run_22.setStyleSheet("background-color: #0284C7; color: white; border: none; border-radius: 6px; padding: 10px;")
             self.lbl_status_log.setStyleSheet("color: #475569;")

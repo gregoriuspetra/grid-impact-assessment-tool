@@ -123,6 +123,77 @@ def get_gen_rated_mw(gen) -> float:
     return get_gen_sgn_mva(gen)
 
 
+def get_network_nominal_freq_hz(app) -> float:
+    """
+    Reads the active PowerFactory network nominal frequency (frnom in Hz, e.g. 50.0 or 60.0).
+    Checks netdat/*.ElmNet and active project/*.ElmNet first (since GetCalcRelevantObjects('*.ElmNet')
+    often returns empty for ElmNet container folders), then GetCalcRelevantObjects, ActiveGrid, and TypSym.
+    """
+    if not app:
+        return 50.0
+    net_candidates = []
+    try:
+        if hasattr(app, "GetProjectFolder"):
+            netdat = app.GetProjectFolder("netdat")
+            if netdat and hasattr(netdat, "GetContents"):
+                net_candidates.extend(netdat.GetContents("*.ElmNet", 1) or [])
+    except Exception:
+        pass
+    if not net_candidates:
+        try:
+            proj = app.GetActiveProject() if hasattr(app, "GetActiveProject") else None
+            if proj and hasattr(proj, "GetContents"):
+                for n_obj in (proj.GetContents("*.ElmNet", 1) or []):
+                    fn = n_obj.GetFullName() if hasattr(n_obj, "GetFullName") else ""
+                    if "IntTemplate" not in fn:
+                        net_candidates.append(n_obj)
+        except Exception:
+            pass
+    try:
+        if hasattr(app, "GetCalcRelevantObjects"):
+            net_candidates.extend(app.GetCalcRelevantObjects("*.ElmNet") or [])
+    except Exception:
+        pass
+    try:
+        grid = app.GetActiveGrid() if hasattr(app, "GetActiveGrid") else None
+        if grid:
+            net_candidates.append(grid)
+    except Exception:
+        pass
+
+    # Pass 1: active (in-service) ElmNet containers
+    for net_obj in net_candidates:
+        if int(safe_get_attr(net_obj, "outserv", 0) or 0) == 1:
+            continue
+        fr_val = safe_get_attr(net_obj, "frnom", None)
+        if fr_val is not None and float(fr_val) > 10.0:
+            return float(fr_val)
+    # Pass 2: any ElmNet container with valid frnom
+    for net_obj in net_candidates:
+        fr_val = safe_get_attr(net_obj, "frnom", None)
+        if fr_val is not None and float(fr_val) > 10.0:
+            return float(fr_val)
+
+    # Pass 3: check active synchronous machine types (TypSym.frnom) excluding GIAT_SMR_TEMPLATE
+    try:
+        if hasattr(app, "GetCalcRelevantObjects"):
+            for g in (app.GetCalcRelevantObjects("*.ElmSym") or []):
+                if int(safe_get_attr(g, "outserv", 0) or 0) == 1:
+                    continue
+                d_val = safe_get_attr(g, "desc", [])
+                if any("GIAT_SMR_TEMPLATE" in str(x) for x in (d_val if isinstance(d_val, (list, tuple)) else [d_val])):
+                    continue
+                typ = safe_get_attr(g, "typ_id", None)
+                if typ:
+                    fr_t = safe_get_attr(typ, "frnom", None)
+                    if fr_t is not None and float(fr_t) > 10.0:
+                        return float(fr_t)
+    except Exception:
+        pass
+
+    return 50.0
+
+
 def clear_pf_output(app) -> None:
     """Clears PowerFactory's output window prior to running a calculation command."""
     try:
@@ -479,25 +550,9 @@ class SteadyStateEngine:
                     generators[name] = {"p_mw": float(p_mw), "q_mvar": float(q_mvar)}
 
             # EXTRACT OFFICIAL POWERFACTORY SUMMARY ATTRIBUTES DIRECTLY
+            # Priority 1: Study Case ElmSummary (whole-system Grid Summary).
+            # Priority 2: Sum across top-level ElmNet grids (never truncating multi-grid models to ElmNet[0] or a single ElmArea/ElmZone).
             pf_summary = {}
-            summary_objs = []
-            try:
-                if hasattr(app, "GetCalcRelevantObjects"):
-                    summary_objs.extend(app.GetCalcRelevantObjects("*.ElmNet") or [])
-                    summary_objs.extend(app.GetCalcRelevantObjects("*.ElmSummary") or [])
-                    summary_objs.extend(app.GetCalcRelevantObjects("*.ElmArea") or [])
-                    summary_objs.extend(app.GetCalcRelevantObjects("*.ElmZone") or [])
-                if not summary_objs and hasattr(app, "GetActiveGrid"):
-                    g = app.GetActiveGrid()
-                    if g:
-                        summary_objs.append(g)
-                if not summary_objs and hasattr(app, "GetActiveProject"):
-                    proj = app.GetActiveProject()
-                    if proj:
-                        summary_objs.append(proj)
-            except Exception as ex:
-                logger.debug(f"Summary object collection note: {ex}")
-
             summary_attrs = [
                 "c:GenP", "c:GenQ", "c:GenS",
                 "c:NetP", "c:NetQ", "c:NetS",
@@ -512,13 +567,51 @@ class SteadyStateEngine:
                 "c:GenPnom", "c:GenPdiff",
                 "c:Gencos", "c:Loadcos", "c:Motcos"
             ]
+            additive_net_attrs = [
+                "c:GenP", "c:GenQ", "c:NetP", "c:NetQ", "c:InterP", "c:InterQ",
+                "c:LoadP", "c:LoadQ", "c:LoadPnom", "c:LoadQnom",
+                "c:LoadPdiff", "c:LoadQdiff", "c:MotP", "c:MotQ",
+                "c:LossP", "c:LossQ", "c:LossQnld", "c:ComprQ", "c:CompQ",
+                "c:GenPnom", "c:GenPdiff",
+            ]
+            try:
+                sys_summaries = app.GetCalcRelevantObjects("*.ElmSummary") or [] if hasattr(app, "GetCalcRelevantObjects") else []
+                for sobj in sys_summaries:
+                    for attr in summary_attrs:
+                        if attr not in pf_summary:
+                            val = safe_get_attr(sobj, attr)
+                            if val is not None:
+                                pf_summary[attr] = float(val)
 
-            for sobj in summary_objs:
-                for attr in summary_attrs:
-                    if attr not in pf_summary:
-                        val = safe_get_attr(sobj, attr)
-                        if val is not None:
-                            pf_summary[attr] = float(val)
+                if not pf_summary and hasattr(app, "GetCalcRelevantObjects"):
+                    raw_nets = app.GetCalcRelevantObjects("*.ElmNet") or []
+                    top_nets = []
+                    for n_obj in raw_nets:
+                        has_net_anc = False
+                        try:
+                            par = n_obj.GetParent() if hasattr(n_obj, "GetParent") else None
+                            while par is not None:
+                                if hasattr(par, "GetClassName") and par.GetClassName() == "ElmNet":
+                                    has_net_anc = True
+                                    break
+                                par = par.GetParent() if hasattr(par, "GetParent") else None
+                        except Exception:
+                            pass
+                        if not has_net_anc:
+                            top_nets.append(n_obj)
+                    nets_to_read = top_nets if top_nets else raw_nets
+                    if len(nets_to_read) == 1:
+                        for attr in summary_attrs:
+                            val = safe_get_attr(nets_to_read[0], attr)
+                            if val is not None:
+                                pf_summary[attr] = float(val)
+                    elif len(nets_to_read) > 1:
+                        for attr in additive_net_attrs:
+                            vals = [float(v) for v in (safe_get_attr(n_o, attr) for n_o in nets_to_read) if v is not None]
+                            if vals:
+                                pf_summary[attr] = sum(vals)
+            except Exception as ex:
+                logger.debug(f"Summary object collection note: {ex}")
 
             gen_p = pf_summary.get("c:GenP", sum(g["p_mw"] for g in generators.values()))
             gen_q = pf_summary.get("c:GenQ", sum(g["q_mvar"] for g in generators.values()))
@@ -535,7 +628,8 @@ class SteadyStateEngine:
             loads_dict = {}
             bus_powers = {}
 
-            # 1. Initialize bus_powers for all ElmTerm objects
+            # 1. Initialize bus_powers for all ElmTerm objects (keeping terminal attributes separate from element sums to prevent double-counting)
+            bus_term_fallback = {}
             for bus in terms:
                 b_name = safe_get_attr(bus, "loc_name")
                 if not b_name:
@@ -547,22 +641,33 @@ class SteadyStateEngine:
                 if q_load is None:
                     q_load = safe_get_attr(bus, "m:Q:lod")
 
-                p_net = safe_get_attr(bus, "m:P") or safe_get_attr(bus, "m:Pnet") or safe_get_attr(bus, "m:P:bus1")
-                q_net = safe_get_attr(bus, "m:Q") or safe_get_attr(bus, "m:Qnet") or safe_get_attr(bus, "m:Q:bus1")
+                p_net = safe_get_attr(bus, "m:P")
+                if p_net is None:
+                    p_net = safe_get_attr(bus, "m:Pnet")
+                if p_net is None:
+                    p_net = safe_get_attr(bus, "m:P:bus1")
+                q_net = safe_get_attr(bus, "m:Q")
+                if q_net is None:
+                    q_net = safe_get_attr(bus, "m:Qnet")
+                if q_net is None:
+                    q_net = safe_get_attr(bus, "m:Q:bus1")
 
-                p_val = float(abs(p_load)) if p_load is not None else (float(abs(p_net)) if p_net is not None else 0.0)
-                q_val = float(abs(q_load)) if q_load is not None else (float(abs(q_net)) if q_net is not None else 0.0)
-
+                bus_term_fallback[b_name] = {
+                    "term_p_lod": float(abs(p_load)) if p_load is not None else 0.0,
+                    "term_q_lod": float(abs(q_load)) if q_load is not None else 0.0,
+                    "term_p_net": float(abs(p_net)) if p_net is not None else 0.0,
+                    "term_q_net": float(abs(q_net)) if q_net is not None else 0.0,
+                }
                 bus_powers[b_name] = {
-                    "p_mw": round(p_val, 2),
-                    "q_mvar": round(q_val, 2),
-                    "p_load_mw": round(float(abs(p_load)), 2) if p_load is not None else 0.0,
-                    "q_load_mvar": round(float(abs(q_load)), 2) if q_load is not None else 0.0,
+                    "p_mw": 0.0,
+                    "q_mvar": 0.0,
+                    "p_load_mw": 0.0,
+                    "q_load_mvar": 0.0,
                     "p_gen_mw": 0.0,
-                    "q_gen_mvar": 0.0
+                    "q_gen_mvar": 0.0,
                 }
 
-            # 2. Extract load flows directly from all in-service ElmLod objects and associate with buses
+            # 2. Extract load flows directly from all in-service ElmLod objects and accumulate per bus
             in_service_load_p_sum = 0.0
             in_service_load_q_sum = 0.0
             for ld in all_loads:
@@ -610,11 +715,8 @@ class SteadyStateEngine:
                             "p_load_mw": 0.0, "q_load_mvar": 0.0,
                             "p_gen_mw": 0.0, "q_gen_mvar": 0.0
                         }
-                    bus_powers[term_name]["p_load_mw"] += round(abs(p_ld), 2)
-                    bus_powers[term_name]["q_load_mvar"] += round(abs(q_ld), 2)
-                    if bus_powers[term_name]["p_mw"] == 0.0:
-                        bus_powers[term_name]["p_mw"] = bus_powers[term_name]["p_load_mw"]
-                        bus_powers[term_name]["q_mvar"] = bus_powers[term_name]["q_load_mvar"]
+                    bus_powers[term_name]["p_load_mw"] += abs(p_ld)
+                    bus_powers[term_name]["q_load_mvar"] += abs(q_ld)
 
             # 3. Associate generator flows with their connection bus terminals
             for gen in gens:
@@ -641,12 +743,31 @@ class SteadyStateEngine:
                 q_calc = safe_get_attr(gen, "m:Q:bus1", None)
                 p_g = float(p_calc) if p_calc is not None else float(safe_get_attr(gen, "pgini", 0.0) or 0.0)
                 q_g = float(q_calc) if q_calc is not None else float(safe_get_attr(gen, "qgini", 0.0) or 0.0)
-                if term_name and term_name in bus_powers:
-                    bus_powers[term_name]["p_gen_mw"] += round(abs(p_g), 2)
-                    bus_powers[term_name]["q_gen_mvar"] += round(abs(q_g), 2)
-                    if bus_powers[term_name]["p_mw"] == 0.0:
-                        bus_powers[term_name]["p_mw"] = bus_powers[term_name]["p_gen_mw"]
-                        bus_powers[term_name]["q_mvar"] = bus_powers[term_name]["q_gen_mvar"]
+                if term_name:
+                    if term_name not in bus_powers:
+                        bus_powers[term_name] = {
+                            "p_mw": 0.0, "q_mvar": 0.0,
+                            "p_load_mw": 0.0, "q_load_mvar": 0.0,
+                            "p_gen_mw": 0.0, "q_gen_mvar": 0.0
+                        }
+                    bus_powers[term_name]["p_gen_mw"] += abs(p_g)
+                    bus_powers[term_name]["q_gen_mvar"] += abs(q_g)
+
+            # 4. Finalize bus_powers totals cleanly (all feeders summed, falling back to terminal attributes only if no ElmLod/ElmSym matched)
+            for b_name, bp_rec in bus_powers.items():
+                fb_t = bus_term_fallback.get(b_name, {})
+                p_ld_tot = bp_rec["p_load_mw"] if bp_rec["p_load_mw"] > 0.0 else fb_t.get("term_p_lod", 0.0)
+                q_ld_tot = bp_rec["q_load_mvar"] if bp_rec["q_load_mvar"] > 0.0 else fb_t.get("term_q_lod", 0.0)
+                p_gn_tot = bp_rec["p_gen_mw"]
+                q_gn_tot = bp_rec["q_gen_mvar"]
+                p_disp = p_ld_tot if p_ld_tot > 0.0 else (p_gn_tot if p_gn_tot > 0.0 else fb_t.get("term_p_net", 0.0))
+                q_disp = q_ld_tot if q_ld_tot > 0.0 else (q_gn_tot if q_gn_tot > 0.0 else fb_t.get("term_q_net", 0.0))
+                bp_rec["p_load_mw"] = round(p_ld_tot, 2)
+                bp_rec["q_load_mvar"] = round(q_ld_tot, 2)
+                bp_rec["p_gen_mw"] = round(p_gn_tot, 2)
+                bp_rec["q_gen_mvar"] = round(q_gn_tot, 2)
+                bp_rec["p_mw"] = round(p_disp, 2)
+                bp_rec["q_mvar"] = round(q_disp, 2)
 
             load_p = pf_summary.get("c:LoadP", in_service_load_p_sum)
             load_q = pf_summary.get("c:LoadQ", in_service_load_q_sum)
@@ -752,7 +873,7 @@ class SteadyStateEngine:
 
         generators = {}
         for i, g in enumerate(gens):
-            is_smr = "smr" in g.lower() or "thorcon" in g.lower() or "pltn" in g.lower()
+            is_smr = is_smr_generator_name(g, smr_name)
             if is_smr:
                 p = round((100.0 if load_factor >= 1.0 else 60.0) if with_smr else 0.0, 1)
                 q = round((20.0 if load_factor >= 1.0 else 12.0) if with_smr else 0.0, 1)
@@ -810,6 +931,9 @@ class SteadyStateEngine:
             if not shc:
                 shc = app.CreateObject("ComShc", "Short Circuit")
 
+            # Detect nominal network frequency (50 Hz vs 60 Hz) from ElmNet / netdat up front
+            f_hz = get_network_nominal_freq_hz(app)
+
             terms = app.GetCalcRelevantObjects("*.ElmTerm") or []
             target_bus = None
             if terms:
@@ -817,6 +941,26 @@ class SteadyStateEngine:
                     target_bus = find_best_named_object(terms, target_bus_name, lambda x: safe_get_attr(x, "loc_name", ""))
                 if not target_bus:
                     target_bus = terms[0]
+
+            if not target_bus:
+                err_full = f"PowerFactory Short-Circuit Failed: No active ElmTerm busbars found in active study case (target='{target_bus_name or 'PCC Bus'}')."
+                logger.error(err_full)
+                return {
+                    "pcc_bus": target_bus_name or "PCC Bus",
+                    "nominal_freq_hz": round(f_hz, 2),
+                    "sim_success": False,
+                    "sim_error": err_full,
+                    "pf_error_code": 1,
+                    "short_circuit_power_mva": 0.0,
+                    "short_circuit_current_ka": 0.0,
+                    "peak_current_ka": 0.0,
+                    "breaking_current_ka": 0.0,
+                    "thermal_current_ka": 0.0,
+                    "rx_ratio": 0.0,
+                    "phi_deg": 0.0,
+                    "scpr_ratio": 0.0,
+                    "is_live_pf": True,
+                }
 
             if target_bus:
                 try:
@@ -833,6 +977,13 @@ class SteadyStateEngine:
                             shc.SetAttribute(attr_k, attr_v)
                     except Exception:
                         pass
+                # Ensure fault clearing time tk_p > 0 on ComShc so PowerFactory natively populates m:Ith
+                for tk_attr in ("tk_p", "Tk"):
+                    try:
+                        if shc.HasAttribute(tk_attr) and float(safe_get_attr(shc, tk_attr, 0.0) or 0.0) <= 0.0:
+                            shc.SetAttribute(tk_attr, 1.0)
+                    except Exception:
+                        pass
 
                 clear_pf_output(app)
                 err = shc.Execute()
@@ -843,6 +994,7 @@ class SteadyStateEngine:
                     logger.error(err_full)
                     return {
                         "pcc_bus": pcc_name_err,
+                        "nominal_freq_hz": round(f_hz, 2),
                         "sim_success": False,
                         "sim_error": err_full,
                         "pf_error_code": int(err),
@@ -908,53 +1060,28 @@ class SteadyStateEngine:
                     or 0.0
                 )
 
-                # Grid R/X ratio at the fault bus
+                # Grid R/X ratio & impedance angle directly from PowerFactory (m:rx or m:R1 / m:X1)
                 rx_ratio = float(
                     safe_get_attr(target_bus, "m:rx", 0.0)
                     or safe_get_attr(target_bus, "m:Rx", 0.0)
                     or 0.0
                 )
+                if rx_ratio <= 0.0:
+                    r1_ohm = float(safe_get_attr(target_bus, "m:R1", 0.0) or safe_get_attr(target_bus, "m:R", 0.0) or 0.0)
+                    x1_ohm = float(safe_get_attr(target_bus, "m:X1", 0.0) or safe_get_attr(target_bus, "m:X", 0.0) or 0.0)
+                    if abs(x1_ohm) > 1e-9 and abs(r1_ohm) > 0.0:
+                        rx_ratio = abs(r1_ohm / x1_ohm)
 
                 # Short-circuit impedance angle (deg) directly from PowerFactory
                 phi_deg = float(
-                    safe_get_attr(target_bus, "m:phi", 0.0)
+                    safe_get_attr(target_bus, "m:phiz", 0.0)
+                    or safe_get_attr(target_bus, "m:phi", 0.0)
                     or safe_get_attr(target_bus, "m:phik", 0.0)
                     or safe_get_attr(target_bus, "m:phi_k", 0.0)
                     or 0.0
                 )
                 if phi_deg == 0.0 and rx_ratio > 0.0:
                     phi_deg = float(np.degrees(np.arctan(1.0 / rx_ratio)))
-
-                # If ip or Ib were not populated by the specific PF command profile, compute via IEC 60909:
-                eff_rx = rx_ratio if rx_ratio > 0.0 else 0.10
-                kappa = 1.02 + 0.98 * np.exp(-3.0 * eff_rx)
-
-                if ip_ka <= 0.0 and ik_ka > 0.0:
-                    ip_ka = float(kappa * np.sqrt(2.0) * ik_ka)
-
-                if ib_ka <= 0.0 and ik_ka > 0.0:
-                    ib_ka = ik_ka
-
-                # Detect nominal network frequency (50 Hz vs 60 Hz) from ElmNet
-                f_hz = 50.0
-                try:
-                    for net_obj in (app.GetCalcRelevantObjects("*.ElmNet") or []):
-                        fr_val = safe_get_attr(net_obj, "frnom", None)
-                        if fr_val is not None and float(fr_val) > 10.0:
-                            f_hz = float(fr_val)
-                            break
-                except Exception:
-                    f_hz = 50.0
-
-                # True IEC 60909 Thermal Equivalent Current formula: Ith = Ik'' * sqrt(m + n)
-                # Where m accounts for DC component decay over fault duration Tk, and n accounts for AC decay
-                if ith_ka <= 0.0 and ik_ka > 0.0:
-                    tk_dur = float(safe_get_attr(shc, "Tk", 1.0) or 1.0)
-                    term = 2.0 * f_hz * tk_dur * np.log(max(1.0001, kappa) - 1.0)
-                    m_factor = (np.exp(2.0 * term) - 1.0) / (2.0 * term) if term != 0 else 0.0
-                    m_factor = max(0.0, float(m_factor))
-                    n_factor = 1.0  # far-from-generator factor per IEC 60909-0
-                    ith_ka = float(ik_ka * np.sqrt(m_factor + n_factor))
 
                 pcc_name = safe_get_attr(target_bus, "loc_name", target_bus_name or "PCC Bus")
 
@@ -1041,15 +1168,17 @@ class SteadyStateEngine:
                     "is_live_pf": True
                 }
 
-        # Offline / Fallback execution with realistic short circuit parameters
-        with_smr_val = "With SMR" in scenario_name or with_smr
+        # Offline / Fallback execution (ONLY when PowerFactory is disconnected)
+        with_smr_val = bool(with_smr)
         sk = round(1150.4 if with_smr_val else 850.5, 1)
         ik = round(4.43 if with_smr_val else 3.27, 2)
         rx = 0.10
         kappa = 1.02 + 0.98 * np.exp(-3.0 * rx)
-        ip = round(kappa * np.sqrt(2.0) * ik, 2)
+        ip = round(float(kappa * np.sqrt(2.0) * ik), 2)
         ib = round(ik * 0.98 if with_smr_val else ik, 2)
-        ith = round(ik, 2)
+        term_off = 2.0 * 50.0 * 1.0 * np.log(max(1.0001, kappa) - 1.0)
+        m_off = max(0.0, float((np.exp(2.0 * term_off) - 1.0) / term_off)) if term_off != 0 else 0.0
+        ith = round(float(ik * np.sqrt(m_off + 1.0)), 2)
         scr = round(4.60 if with_smr_val else 3.40, 2)
         chosen_bus = target_bus_name or "Air Anyir"
 

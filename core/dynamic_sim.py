@@ -21,6 +21,7 @@ from core.steady_state import (
     parse_smr_names,
     is_smr_generator_name,
     find_best_named_object,
+    get_network_nominal_freq_hz,
     clear_pf_output,
     extract_pf_output_errors,
 )
@@ -422,16 +423,61 @@ class DynamicSimEngine:
         except Exception as ex:
             logger.debug(f"Event cleanup notice: {ex}")
 
-    def _find_element(self, app, class_name: str, target_name: Optional[str]):
-        """Finds a calculation-relevant element matching target name using strict multi-pass priority."""
+    def _find_element(self, app, class_name: str, target_name: Optional[str], allow_fallback_first: bool = False):
+        """
+        Finds a calculation-relevant element matching target_name using strict multi-pass priority.
+        Returns None when target_name is specified and no match exists (unless allow_fallback_first=True),
+        so GIAT never silently trips an unrelated element.
+        """
         elems = app.GetCalcRelevantObjects(f"*.{class_name}") or []
         if not elems:
             return None
-        if not target_name:
-            return elems[0]
+        if not target_name or not str(target_name).strip():
+            return elems[0] if allow_fallback_first else None
 
         matched = find_best_named_object(elems, target_name, lambda el: safe_get_attr(el, "loc_name", ""))
-        return matched if matched is not None else elems[0]
+        if matched is not None:
+            return matched
+        return elems[0] if allow_fallback_first else None
+
+    def _get_direct_terminal_bus(self, elem: Any) -> Optional[Any]:
+        """Returns the direct local terminal bus (ElmTerm) to which elem is connected (without traversing transformers)."""
+        if not elem:
+            return None
+
+        for attr_b in ("bus1", "bushv", "buslv"):
+            b_ref = safe_get_attr(elem, attr_b, None)
+            if b_ref:
+                cterm = safe_get_attr(b_ref, "cterm", None) or getattr(b_ref, "cterm", None) or b_ref
+                if cterm and hasattr(cterm, "GetClassName") and "ElmTerm" in cterm.GetClassName():
+                    return cterm
+                if hasattr(b_ref, "GetParent"):
+                    try:
+                        par = b_ref.GetParent()
+                        if par and hasattr(par, "GetClassName") and "ElmTerm" in par.GetClassName():
+                            return par
+                    except Exception:
+                        pass
+
+        if hasattr(elem, "GetTerminal"):
+            try:
+                t0 = elem.GetTerminal(0)
+                if t0 and hasattr(t0, "GetClassName") and "ElmTerm" in t0.GetClassName():
+                    return t0
+            except Exception:
+                pass
+
+        if hasattr(elem, "GetConnectedElements"):
+            for args in ((0,), ()):
+                try:
+                    conns = elem.GetConnectedElements(*args) or []
+                    for c in conns:
+                        if hasattr(c, "GetClassName") and "ElmTerm" in c.GetClassName():
+                            return c
+                except Exception:
+                    pass
+
+        return None
 
     def _get_connected_bus(self, elem: Any) -> Optional[Any]:
         """
@@ -440,69 +486,71 @@ class DynamicSimEngine:
         transformer (e.g. GSU / Unit Transformer), it traverses across the transformer
         to the High-Voltage (HV) grid bus (the true Point of Common Coupling / grid interface).
         """
-        if not elem:
-            return None
-
-        local_bus = None
-        # Check standard bus1 attribute (ElmSym, ElmLod, ElmLne)
-        if hasattr(elem, "bus1") and elem.bus1:
-            b1 = elem.bus1
-            cterm = getattr(b1, "cterm", b1)
-            if cterm and hasattr(cterm, "GetClassName") and "ElmTerm" in cterm.GetClassName():
-                local_bus = cterm
-            else:
-                local_bus = b1
-
-        # Fallback using GetConnectedElements
-        if not local_bus and hasattr(elem, "GetConnectedElements"):
-            try:
-                conns = elem.GetConnectedElements(0)
-                for c in conns:
-                    if hasattr(c, "GetClassName") and "ElmTerm" in c.GetClassName():
-                        local_bus = c
-                        break
-            except Exception:
-                pass
-
+        local_bus = self._get_direct_terminal_bus(elem)
         if not local_bus:
             return None
 
         # Check if local_bus is connected to a Step-Up Transformer (ElmTr2 / ElmTr3)
-        # If so, traverse through the transformer to the High-Voltage grid bus!
+        # Inspect StaCubic cubicles first, then GetConnectedElements fallbacks in isolated try blocks
         try:
             connected_trafos = []
+            seen_tr = set()
+
+            def _add_cand_trafo(cand):
+                if not cand or not hasattr(cand, "GetClassName"):
+                    return
+                c_cls = cand.GetClassName()
+                if "ElmTr2" in c_cls or "ElmTr3" in c_cls:
+                    key = cand.GetFullName() if hasattr(cand, "GetFullName") else id(cand)
+                    if key not in seen_tr:
+                        seen_tr.add(key)
+                        connected_trafos.append(cand)
+
+            if hasattr(local_bus, "GetContents"):
+                try:
+                    for cub in (local_bus.GetContents("*.StaCubic") or local_bus.GetContents() or []):
+                        _add_cand_trafo(safe_get_attr(cub, "obj_id", None))
+                except Exception:
+                    pass
+
             if hasattr(local_bus, "GetConnectedElements"):
-                all_conns = local_bus.GetConnectedElements(0) or local_bus.GetConnectedElements() or []
-                for c in all_conns:
-                    c_cls = c.GetClassName() if hasattr(c, "GetClassName") else ""
-                    if "ElmTr2" in c_cls or "ElmTr3" in c_cls:
-                        connected_trafos.append(c)
+                for args in ((), (0,)):
+                    try:
+                        for c in (local_bus.GetConnectedElements(*args) or []):
+                            _add_cand_trafo(c)
+                    except Exception:
+                        pass
 
             for tr in connected_trafos:
-                # 1. Direct bushv attribute on ElmTr2
-                hv_bus = None
-                if hasattr(tr, "bushv"):
-                    hv_cand = getattr(tr.bushv, "cterm", tr.bushv)
-                    if hv_cand and hasattr(hv_cand, "GetClassName") and "ElmTerm" in hv_cand.GetClassName():
-                        hv_bus = hv_cand
+                tr_buses = []
+                for attr_t in ("bushv", "buslv", "bus1", "bus2", "bus3"):
+                    cub_t = safe_get_attr(tr, attr_t, None)
+                    if cub_t:
+                        ct = safe_get_attr(cub_t, "cterm", None) or getattr(cub_t, "cterm", None) or cub_t
+                        if ct and hasattr(ct, "GetClassName") and "ElmTerm" in ct.GetClassName() and ct not in tr_buses:
+                            tr_buses.append(ct)
 
-                # 2. Compare bus1 and bus2 terminals
-                b1 = getattr(getattr(tr, "bus1", None), "cterm", getattr(tr, "bus1", None))
-                b2 = getattr(getattr(tr, "bus2", None), "cterm", getattr(tr, "bus2", None))
-                other_bus = b2 if b1 == local_bus else (b1 if b2 == local_bus else None)
+                v_local = float(safe_get_attr(local_bus, "uknom", 0.0) or safe_get_attr(local_bus, "Unom", 0.0) or 0.0)
+                best_hv = None
+                best_v = v_local
+                for cand_bus in tr_buses:
+                    if cand_bus == local_bus:
+                        continue
+                    v_cand = float(safe_get_attr(cand_bus, "uknom", 0.0) or safe_get_attr(cand_bus, "Unom", 0.0) or 0.0)
+                    if v_cand > best_v:
+                        best_hv = cand_bus
+                        best_v = v_cand
+                    elif best_hv is None and v_local < 50.0 and v_cand >= v_local:
+                        best_hv = cand_bus
+                        best_v = v_cand
 
-                target_hv = hv_bus or other_bus
-                if target_hv and target_hv != local_bus:
-                    v_local = float(getattr(local_bus, "uknom", 0.0) or getattr(local_bus, "Unom", 0.0) or 0.0)
-                    v_target = float(getattr(target_hv, "uknom", 0.0) or getattr(target_hv, "Unom", 0.0) or 0.0)
-                    # If target bus is higher voltage (step-up to grid), jump to it!
-                    if v_target > v_local:
-                        logger.info(f"Traversed GSU transformer '{safe_get_attr(tr, 'loc_name', '')}': local bus '{safe_get_attr(local_bus, 'loc_name', '')}' ({v_local} kV) -> Grid HV bus '{safe_get_attr(target_hv, 'loc_name', '')}' ({v_target} kV)")
-                        return target_hv
-                    # If local bus is a low-voltage unit bus (< 50 kV) and other bus is on grid
-                    if v_local < 50.0 and v_target >= v_local:
-                        logger.info(f"Traversed transformer to grid bus '{safe_get_attr(target_hv, 'loc_name', '')}'")
-                        return target_hv
+                if best_hv is not None:
+                    logger.info(
+                        f"Traversed GSU transformer '{safe_get_attr(tr, 'loc_name', '')}': "
+                        f"local bus '{safe_get_attr(local_bus, 'loc_name', '')}' ({v_local} kV) -> "
+                        f"Grid HV bus '{safe_get_attr(best_hv, 'loc_name', '')}' ({best_v} kV)"
+                    )
+                    return best_hv
         except Exception as ex:
             logger.debug(f"Transformer grid bus resolution note: {ex}")
 
@@ -645,9 +693,9 @@ class DynamicSimEngine:
                     bus_loads_map.setdefault(b_actual_name, []).append(ld_obj)
                 continue
 
-            # 2. Fallback: Direct match on an individual ElmLod name (legacy compatibility)
-            ld_direct = self._find_element(app, "ElmLod", tok)
-            if ld_direct:
+            # 2. Fallback: Direct match on an individual in-service ElmLod name (legacy compatibility)
+            ld_direct = self._find_element(app, "ElmLod", tok, allow_fallback_first=False)
+            if ld_direct and int(safe_get_attr(ld_direct, "outserv", 0) or 0) == 0:
                 ld_nm = safe_get_attr(ld_direct, "loc_name", "")
                 if ld_nm and ld_nm not in seen_load_names:
                     seen_load_names.add(ld_nm)
@@ -659,9 +707,10 @@ class DynamicSimEngine:
                     monitored_buses.append(b_obj)
                 bus_loads_map.setdefault(b_actual_name, []).append(ld_direct)
 
-        # Fallback if no tokens matched
-        if not matched_loads and all_loads:
-            ld0 = all_loads[0]
+        # Fallback ONLY when no target_element_name tokens were provided
+        if not tokens and not matched_loads and all_loads:
+            in_serv_lds = [ld for ld in all_loads if int(safe_get_attr(ld, "outserv", 0) or 0) == 0]
+            ld0 = in_serv_lds[0] if in_serv_lds else all_loads[0]
             matched_loads.append(ld0)
             b0 = self._get_connected_bus(ld0)
             if b0:
@@ -687,6 +736,7 @@ class DynamicSimEngine:
         self._last_target_elem_2 = None
         self._last_monitored_load_buses = []
         self._last_substation_loads_map = {}
+        self._last_tripped_gen_names = set()
         if not evt_folder:
             return None, "No IntEvt Folder"
 
@@ -715,6 +765,7 @@ class DynamicSimEngine:
             for gen_obj in gens_to_trip:
                 gen_name = safe_get_attr(gen_obj, "loc_name", "Generator")
                 tripped_gen_names.append(gen_name)
+                self._last_tripped_gen_names.add(gen_name.strip().lower())
                 try:
                     evt_sw = evt_folder.CreateObject("EvtSwitch", f"Trip {gen_name}")
                     if evt_sw:
@@ -847,21 +898,8 @@ class DynamicSimEngine:
             return line_obj, f"Fault & Trip Line(s) '{joined_names}' (Fault: {t_fault}s, Clearing: {t_end}s)"
 
     def _get_nominal_freq_hz(self, app) -> float:
-        """Reads the network nominal frequency (frnom in Hz, e.g. 50.0 or 60.0) directly from PowerFactory ElmNet."""
-        try:
-            nets = app.GetCalcRelevantObjects("*.ElmNet") or []
-            for net in nets:
-                fr = safe_get_attr(net, "frnom", None)
-                if fr is not None and float(fr) > 10.0:
-                    return float(fr)
-            grid = app.GetActiveGrid() if hasattr(app, "GetActiveGrid") else None
-            if grid:
-                fr = safe_get_attr(grid, "frnom", None)
-                if fr is not None and float(fr) > 10.0:
-                    return float(fr)
-        except Exception:
-            pass
-        return 50.0
+        """Reads the network nominal frequency (frnom in Hz, e.g. 50.0 or 60.0) directly from PowerFactory ElmNet / netdat."""
+        return get_network_nominal_freq_hz(app)
 
     def _get_bus_nominal_kv(self, bus_obj) -> float:
         """Reads the nominal line-to-line voltage (uknom in kV) directly from PowerFactory ElmTerm."""
@@ -1240,22 +1278,27 @@ class DynamicSimEngine:
 
             speed_col = freq_hz_col if freq_hz_col != -1 else speed_pu_col
 
-            # 2. Voltage column selection: find both direct kV (m:Ul) and p.u. (m:u)
+            # 2. Voltage column selection: resolve (m:Ul, m:u) from the SAME element so HV bus kV and LV gen p.u. never mix
             if prefer_gen_channels and target_gen_name:
                 volt_kv_col = match_elem_col(volt_kv_candidates, target_gen_name)
-                if volt_kv_col == -1:
-                    volt_kv_col = match_elem_col(volt_kv_candidates, target_bus_name)
                 volt_pu_col = match_elem_col(volt_pu_candidates, target_gen_name)
-                if volt_pu_col == -1:
+                if volt_kv_col == -1 and volt_pu_col == -1:
+                    # Fallback to bus p.u. only so v_kv scales cleanly with target_gen's nominal_voltage_kv
                     volt_pu_col = match_elem_col(volt_pu_candidates, target_bus_name)
             else:
                 volt_kv_col = match_elem_col(volt_kv_candidates, target_bus_name)
                 volt_pu_col = match_elem_col(volt_pu_candidates, target_bus_name)
 
-                if volt_kv_col == -1 and volt_kv_candidates:
-                    volt_kv_col = volt_kv_candidates[0]
-                if volt_pu_col == -1 and volt_pu_candidates:
-                    volt_pu_col = volt_pu_candidates[0]
+                if volt_kv_col == -1 and volt_pu_col == -1 and all_volt_candidates:
+                    fb_col = all_volt_candidates[0]
+                    fb_elem = elem_headers[fb_col] if fb_col < len(elem_headers) else ""
+                    if fb_elem:
+                        volt_kv_col = match_elem_col(volt_kv_candidates, fb_elem)
+                        volt_pu_col = match_elem_col(volt_pu_candidates, fb_elem)
+                    elif fb_col in volt_kv_candidates:
+                        volt_kv_col = fb_col
+                    else:
+                        volt_pu_col = fb_col
 
             # 3. Active & Reactive Power column selection:
             def col_has_signal(c_idx: int) -> bool:
@@ -1370,7 +1413,7 @@ class DynamicSimEngine:
                 raw_v_kv = safe_float(r[volt_kv_col], default=-1.0) if (volt_kv_col != -1 and volt_kv_col < len(r)) else -1.0
                 raw_v_pu = safe_float(r[volt_pu_col], default=-1.0) if (volt_pu_col != -1 and volt_pu_col < len(r)) else -1.0
 
-                if not prefer_gen_channels and raw_v_pu <= 0.0 and volt_pu_candidates:
+                if not prefer_gen_channels and volt_kv_col == -1 and volt_pu_col == -1 and raw_v_pu <= 0.0 and raw_v_kv <= 0.0 and volt_pu_candidates:
                     for alt_col in volt_pu_candidates:
                         if alt_col < len(r):
                             alt_v = safe_float(r[alt_col], default=-1.0)
@@ -1612,36 +1655,43 @@ class DynamicSimEngine:
                     except Exception:
                         pass
 
-            # Locate voltage columns (both direct kV m:Ul and p.u. m:u)
+            # Locate voltage columns from the SAME element (never mix m:Ul from one element with m:u from another)
             col_volt_kv = -1
             col_volt_pu = -1
             volt_search_objs = ([target_gen, pcc_bus] if prefer_gen_channels else [pcc_bus, target_gen])
             if hasattr(res, "FindColumn"):
-                for v_obj in volt_search_objs:
+                for idx_vo, v_obj in enumerate(volt_search_objs):
                     if not v_obj:
                         continue
-                    if col_volt_kv < 0:
+                    cand_kv = -1
+                    cand_pu = -1
+                    # When prefer_gen_channels falls back to pcc_bus (idx_vo == 1), only take p.u. so HV kV isn't paired with LV nominal_voltage_kv
+                    allow_direct_kv = not (prefer_gen_channels and idx_vo > 0)
+                    if allow_direct_kv:
                         for var in ["m:Ul", "m:Ul:bus1"]:
                             try:
                                 c = res.FindColumn(v_obj, var)
                                 if isinstance(c, (tuple, list)):
                                     c = c[-1]
                                 if int(c) >= 0:
-                                    col_volt_kv = int(c)
+                                    cand_kv = int(c)
                                     break
                             except Exception:
                                 pass
-                    if col_volt_pu < 0:
-                        for var in ["m:u", "m:u:bus1", "m:u1"]:
-                            try:
-                                c = res.FindColumn(v_obj, var)
-                                if isinstance(c, (tuple, list)):
-                                    c = c[-1]
-                                if int(c) >= 0:
-                                    col_volt_pu = int(c)
-                                    break
-                            except Exception:
-                                pass
+                    for var in ["m:u", "m:u:bus1", "m:u1"]:
+                        try:
+                            c = res.FindColumn(v_obj, var)
+                            if isinstance(c, (tuple, list)):
+                                c = c[-1]
+                            if int(c) >= 0:
+                                cand_pu = int(c)
+                                break
+                        except Exception:
+                            pass
+                    if cand_kv >= 0 or cand_pu >= 0:
+                        col_volt_kv = cand_kv
+                        col_volt_pu = cand_pu
+                        break
 
             # Locate P & Q columns
             col_p = -1
@@ -2060,11 +2110,45 @@ class DynamicSimEngine:
             target_elem_2 = getattr(self, "_last_target_elem_2", None)
             monitored_load_buses = getattr(self, "_last_monitored_load_buses", []) or []
             substation_loads_map = getattr(self, "_last_substation_loads_map", {}) or {}
+            tripped_gen_names_set = getattr(self, "_last_tripped_gen_names", set()) or set()
+
+            pcc_bus = self._find_element(app, "ElmTerm", target_bus_name, allow_fallback_first=True)
+
+            if target_elem is None:
+                nom_f_err = self._get_nominal_freq_hz(app)
+                nom_kv_err = self._get_bus_nominal_kv(pcc_bus)
+                pcc_nm_err = safe_get_attr(pcc_bus, "loc_name", target_bus_name or "PCC Bus")
+                full_err = f"PowerFactory Contingency Setup Failed: {evt_desc}"
+                logger.error(full_err)
+                self._restore_user_evt_folder(evt_folder)
+                return {
+                    "sim_success": False,
+                    "sim_error": full_err,
+                    "pf_error_code": 1,
+                    "event_type": event_type,
+                    "fault_clearing_time_ms": fault_clearing_time_ms,
+                    "sim_duration_sec": sim_duration_sec,
+                    "time_sec": [],
+                    "frequency_hz": [],
+                    "nominal_freq_hz": nom_f_err,
+                    "voltage_pu": [],
+                    "voltage_kv": [],
+                    "nominal_voltage_kv": nom_kv_err,
+                    "active_power_mw": [],
+                    "reactive_power_mvar": [],
+                    "freq_nadir_hz": 0.0,
+                    "freq_max_hz": 0.0,
+                    "min_voltage_pu": 0.0,
+                    "min_voltage_kv": 0.0,
+                    "target_element": target_element_name or event_type,
+                    "pq_measured_element": target_element_name or event_type,
+                    "monitored_bus_name": pcc_nm_err,
+                    "is_live_pf": True,
+                }
 
             # 3. Setup Monitored Elements & ElmRes
             # For N-2 Line Trip: check if target_elem and target_elem_2 share a common terminal bus.
             # If they share a bus, monitor that common bus; if not, monitor both Bus 1 and Bus 2!
-            pcc_bus = self._find_element(app, "ElmTerm", target_bus_name)
             monitored_bus = None
             monitored_bus_2 = None
 
@@ -2107,18 +2191,26 @@ class DynamicSimEngine:
             nominal_voltage_kv = self._get_bus_nominal_kv(monitored_bus)
             nominal_voltage_2_kv = self._get_bus_nominal_kv(monitored_bus_2) if monitored_bus_2 else nominal_voltage_kv
 
+            # Select an in-service, NON-TRIPPED synchronized generator as fallback frequency reference
+            # (Never use a generator tripped open at t = 1.0 s for grid frequency fallback, as its disconnected shaft overspeeds!)
             target_gen = None
-            if "smr" in event_type.lower() or "gen" in event_type.lower():
-                target_gen = target_elem
-            elif with_smr:
-                smr_list = parse_smr_names(smr_name)
-                target_gen = self._find_element(app, "ElmSym", smr_list[0] if smr_list else smr_name)
-            else:
-                # In Without-SMR scenarios, never monitor the out-of-service SMR; pick an in-service generator
+            if with_smr:
+                for smr_cand_nm in parse_smr_names(smr_name):
+                    if smr_cand_nm.strip().lower() not in tripped_gen_names_set:
+                        g_smr_cand = self._find_element(app, "ElmSym", smr_cand_nm, allow_fallback_first=False)
+                        if g_smr_cand and int(safe_get_attr(g_smr_cand, "outserv", 0) or 0) == 0:
+                            target_gen = g_smr_cand
+                            break
+            if target_gen is None:
                 for g_cand in (app.GetCalcRelevantObjects("*.ElmSym") or []):
-                    if int(safe_get_attr(g_cand, "outserv", 0) or 0) == 0:
+                    g_cand_nm = (safe_get_attr(g_cand, "loc_name", "") or "").strip().lower()
+                    if int(safe_get_attr(g_cand, "outserv", 0) or 0) == 0 and g_cand_nm not in tripped_gen_names_set:
+                        if not with_smr and is_smr_generator_name(g_cand_nm, smr_name):
+                            continue
                         target_gen = g_cand
                         break
+            if target_gen is None and ("smr" in event_type.lower() or "gen" in event_type.lower()):
+                target_gen = target_elem
 
             # Register channels for monitored_bus (m:fehz, m:Ul, m:Pflow, m:Qflow), connected bus branches (exact cubicle side), and target_elem
             bus_connected_elems = self._get_bus_connected_elements(app, monitored_bus, exclude_elem=target_elem, exclude_elem_2=target_elem_2)
@@ -2168,15 +2260,17 @@ class DynamicSimEngine:
                 if g_outserv or (is_smr_generator_name(g_nm, smr_name) and not with_smr):
                     continue
                 seen_gen_names.add(g_nm)
-                g_bus_obj = self._get_connected_bus(g_obj)
+                g_bus_obj = self._get_direct_terminal_bus(g_obj) or self._get_connected_bus(g_obj)
+                g_hv_bus_obj = self._get_connected_bus(g_obj)
                 g_bus_nm = safe_get_attr(g_bus_obj, "loc_name", "") if g_bus_obj else ""
+                g_hv_bus_nm = safe_get_attr(g_hv_bus_obj, "loc_name", "") if g_hv_bus_obj else ""
                 g_nom_kv = self._get_bus_nominal_kv(g_bus_obj) if g_bus_obj else nominal_voltage_kv
                 self._setup_res_variables(app, [g_bus_obj, g_obj] if g_bus_obj else [g_obj], monitored_bus=g_bus_obj)
                 all_gen_meta.append({
                     "gen_obj": g_obj,
                     "gen_name": g_nm,
                     "bus_obj": g_bus_obj,
-                    "bus_name": g_bus_nm or monitored_bus_name,
+                    "bus_name": g_bus_nm or g_hv_bus_nm or monitored_bus_name,
                     "nominal_kv": float(g_nom_kv),
                     "outserv": bool(g_outserv),
                 })

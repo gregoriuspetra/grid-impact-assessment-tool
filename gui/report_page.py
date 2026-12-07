@@ -89,17 +89,7 @@ class ReportPage(QScrollArea):
             return
 
         try:
-            is_hist = bool(hasattr(main_win, "dashboard_page") and getattr(main_win.dashboard_page, "is_history_load", False))
-            if is_hist:
-                assessment_data = dict(batch_res)
-            else:
-                summary = self.connector.get_summary()
-                hv_elements = self.connector.get_hv_grid_elements(min_voltage_kv=100.0)
-                if batch_res.get("project_name") and summary.get("project_name") and batch_res.get("project_name") != summary.get("project_name"):
-                    assessment_data = dict(batch_res)
-                else:
-                    assessment_data = {**summary, **hv_elements, **batch_res}
-
+            assessment_data = dict(batch_res)
             pdf_path = GridImpactPDFGenerator.generate_pdf(save_path, assessment_data)
             QMessageBox.information(
                 self, 

@@ -290,9 +290,9 @@ class PowerFactoryConnector:
 
         self._activate_study_case()
 
-        all_gens = self.app.GetCalcRelevantObjects("*.ElmSym")
-        all_loads = self.app.GetCalcRelevantObjects("*.ElmLod")
-        all_lines = self.app.GetCalcRelevantObjects("*.ElmLne")
+        all_gens = self.app.GetCalcRelevantObjects("*.ElmSym") or []
+        all_loads = self.app.GetCalcRelevantObjects("*.ElmLod") or []
+        all_lines = self.app.GetCalcRelevantObjects("*.ElmLne") or []
 
         # 1. Detect ALL SMR Generators ('smr', 'pltn', 'reaktor', 'thorcon', or GIAT template tag)
         smr_objs = []
@@ -894,16 +894,19 @@ class PowerFactoryConnector:
                 "is_custom_pfd": False
             }
 
-        proj = self.app.GetActiveProject()
-        if proj:
-            self.active_project_name = proj.GetAttribute("loc_name")
+        try:
+            proj = self.app.GetActiveProject()
+            if proj:
+                self.active_project_name = proj.GetAttribute("loc_name")
+        except Exception:
+            proj = None
 
         self._activate_study_case()
 
-        all_buses = self.app.GetCalcRelevantObjects("*.ElmTerm")
-        all_lines = self.app.GetCalcRelevantObjects("*.ElmLne")
-        all_gens = self.app.GetCalcRelevantObjects("*.ElmSym")
-        all_loads = self.app.GetCalcRelevantObjects("*.ElmLod")
+        all_buses = self.app.GetCalcRelevantObjects("*.ElmTerm") or []
+        all_lines = self.app.GetCalcRelevantObjects("*.ElmLne") or []
+        all_gens = self.app.GetCalcRelevantObjects("*.ElmSym") or []
+        all_loads = self.app.GetCalcRelevantObjects("*.ElmLod") or []
         self._collect_operation_scenarios()
 
         all_bus_names = [b.GetAttribute("loc_name") for b in all_buses if b.GetAttribute("loc_name")]
@@ -950,7 +953,7 @@ class PowerFactoryConnector:
         if not self.is_connected or not self.app:
             return all_elements
 
-        all_buses = self.app.GetCalcRelevantObjects("*.ElmTerm")
+        all_buses = self.app.GetCalcRelevantObjects("*.ElmTerm") or []
         hv_buses = []
         for b in all_buses:
             name = b.GetAttribute("loc_name")
@@ -1353,9 +1356,12 @@ class PowerFactoryConnector:
         """
         count = max(1, int(count))
         if not self.is_connected or not self.app:
-            existing_nums = {len(self.offline_injected_units) + i + 1 for i in range(count)}
+            existing_offline_names = {u.get("gen_name") for u in self.offline_injected_units}
             added = []
-            for idx in sorted(existing_nums):
+            idx = 1
+            for _ in range(count):
+                while f"PLTN_SMR_{idx}" in existing_offline_names:
+                    idx += 1
                 u = {
                     "gen_name": f"PLTN_SMR_{idx}",
                     "poi_bus": poi_bus_name or "Air Anyir",
@@ -1367,7 +1373,9 @@ class PowerFactoryConnector:
                     "label": f"PLTN_SMR_{idx} @ {poi_bus_name or 'Air Anyir'} (150 kV) — 45 MW [Offline]",
                 }
                 self.offline_injected_units.append(u)
+                existing_offline_names.add(u["gen_name"])
                 added.append(u["gen_name"])
+                idx += 1
             return {"success": True, "added": added, "message": f"Added {len(added)} SMR unit(s) (Offline Preview)."}
 
         proj = self.app.GetActiveProject()
