@@ -3,6 +3,7 @@ import os
 import sys
 import logging
 from typing import Dict, Any, List, Optional
+from core.app_paths import get_bundle_dir
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("PFConnector")
@@ -11,7 +12,7 @@ class PowerFactoryConnector:
     """Manages connection to DIgSILENT PowerFactory with 5-point detection status tracking."""
 
     DEFAULT_API_PATH = r"C:\Program Files\DIgSILENT\PowerFactory 2024 SP1\Python\3.12"
-    SMR_TEMPLATE_DZ_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "SMR_v5.dz")
+    SMR_TEMPLATE_DZ_PATH = os.path.join(get_bundle_dir(), "SMR_v5.dz")
     SMR_INJECT_TAG = "GIAT_SMR_TEMPLATE"
 
     def __init__(self, pf_path: Optional[str] = None):

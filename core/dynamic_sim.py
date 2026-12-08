@@ -15,6 +15,7 @@ import datetime
 import numpy as np
 from typing import Dict, Any, Optional, List, Tuple
 
+from core.app_paths import get_data_dir
 from core.steady_state import (
     safe_get_attr,
     is_low_load_scenario,
@@ -1487,7 +1488,7 @@ class DynamicSimEngine:
         if not res:
             return None
 
-        scratch_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scratch")
+        scratch_dir = os.path.join(get_data_dir(), "scratch")
         os.makedirs(scratch_dir, exist_ok=True)
         csv_path = os.path.join(scratch_dir, f"pf_rms_data_{os.getpid()}.csv")
         persistent_copy_path = os.path.join(scratch_dir, "last_pf_rms_export.csv")
@@ -2277,7 +2278,7 @@ class DynamicSimEngine:
 
             # Remove any stale exported CSV from previous scenario runs so failed runs never read stale waveforms
             try:
-                scratch_dir_clean = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scratch")
+                scratch_dir_clean = os.path.join(get_data_dir(), "scratch")
                 stale_csv = os.path.join(scratch_dir_clean, "last_pf_rms_export.csv")
                 if os.path.exists(stale_csv):
                     os.remove(stale_csv)
@@ -2462,7 +2463,7 @@ class DynamicSimEngine:
 
                 if monitored_bus_2 and monitored_bus_2_name:
                     t_elem_2_name = safe_get_attr(target_elem_2, "loc_name", None) if target_elem_2 else None
-                    scratch_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scratch")
+                    scratch_dir = os.path.join(get_data_dir(), "scratch")
                     persistent_copy_path = os.path.join(scratch_dir, "last_pf_rms_export.csv")
                     if os.path.exists(persistent_copy_path) and os.path.getsize(persistent_copy_path) > 50:
                         live_data_2 = self._parse_pf_exported_csv(
@@ -2487,7 +2488,7 @@ class DynamicSimEngine:
 
                 multi_bus_series = []
                 if multi_load_bus_meta:
-                    scratch_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scratch")
+                    scratch_dir = os.path.join(get_data_dir(), "scratch")
                     persistent_copy_path = os.path.join(scratch_dir, "last_pf_rms_export.csv")
                     has_csv = os.path.exists(persistent_copy_path) and os.path.getsize(persistent_copy_path) > 50
                     for bm in multi_load_bus_meta:
@@ -2537,7 +2538,7 @@ class DynamicSimEngine:
                 # Extract per-generator dynamic series (f(t), V(t), P(t), Q(t)) for all generators in the project
                 generator_dynamics_map = {}
                 if all_gen_meta:
-                    scratch_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scratch")
+                    scratch_dir = os.path.join(get_data_dir(), "scratch")
                     persistent_copy_path = os.path.join(scratch_dir, "last_pf_rms_export.csv")
                     has_csv = os.path.exists(persistent_copy_path) and os.path.getsize(persistent_copy_path) > 50
                     for gm in all_gen_meta:

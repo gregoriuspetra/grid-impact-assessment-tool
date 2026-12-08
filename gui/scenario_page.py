@@ -1,17 +1,147 @@
 # -*- coding: utf-8 -*-
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
                              QFrame, QComboBox, QDoubleSpinBox, QMessageBox, QScrollArea, QProgressBar,
-                             QApplication)
-from PySide6.QtCore import Qt, QEvent, Signal
+                             QApplication, QLineEdit, QListView)
+from PySide6.QtCore import Qt, QEvent, Signal, QTimer
 from PySide6.QtGui import QFont, QStandardItemModel, QStandardItem
 
 from core.batch_runner import GridImpactBatchRunner
 
 
-class MultiSelectSubstationCombo(QComboBox):
+class _PopupSearchMixin:
     """
-    Checkable Multi-Select QComboBox allowing users to select one or multiple
-    Load Substation Buses simultaneously for Load Rejection scenarios (DYN-03..DYN-06).
+    Adds a live 🔍 Search input bar at the top of any QComboBox dropdown popup
+    (works seamlessly for both single-select and checkable multi-select combos).
+    """
+
+    def _init_popup_search(self, placeholder: str = "🔍 Search component..."):
+        self._search_placeholder = placeholder
+        self._search_edit = None
+        self._search_is_dark = True
+        self._search_single_select = False
+        self._setup_popup_search_bar()
+
+    def _setup_popup_search_bar(self):
+        view = self.view()
+        if not isinstance(view, QListView):
+            view = QListView(self)
+            self.setView(view)
+        container = view.parentWidget()
+        if container is None or container.layout() is None:
+            return
+        if self._search_edit is None:
+            self._search_edit = QLineEdit(container)
+            self._search_edit.setObjectName("popupSearchBox")
+            self._search_edit.setPlaceholderText(self._search_placeholder)
+            self._search_edit.setClearButtonEnabled(True)
+            self._search_edit.setMinimumHeight(30)
+            self._search_edit.setFont(QFont("Segoe UI", 9.5))
+            self._search_edit.textChanged.connect(self._filter_popup_rows)
+            self._search_edit.installEventFilter(self)
+            container.layout().insertWidget(0, self._search_edit)
+            self.set_search_theme(self._search_is_dark)
+
+    def set_search_theme(self, is_dark: bool):
+        self._search_is_dark = bool(is_dark)
+        if not self._search_edit:
+            return
+        if is_dark:
+            self._search_edit.setStyleSheet(
+                "QLineEdit#popupSearchBox { background-color: #1E293B; color: #F8FAFC; "
+                "border: 1px solid #38BDF8; border-radius: 5px; padding: 4px 8px; margin: 4px 4px 2px 4px; }"
+                "QLineEdit#popupSearchBox:focus { border: 1.5px solid #38BDF8; background-color: #0F172A; }"
+            )
+        else:
+            self._search_edit.setStyleSheet(
+                "QLineEdit#popupSearchBox { background-color: #F8FAFC; color: #0F172A; "
+                "border: 1px solid #0284C7; border-radius: 5px; padding: 4px 8px; margin: 4px 4px 2px 4px; }"
+                "QLineEdit#popupSearchBox:focus { border: 1.5px solid #0284C7; background-color: #FFFFFF; }"
+            )
+
+    def _filter_popup_rows(self, text: str):
+        view = self.view()
+        model = self.model()
+        if not view or not model or not hasattr(view, "setRowHidden"):
+            return
+        tokens = [t for t in (text or "").strip().lower().split() if t]
+        first_visible = -1
+        for row in range(model.rowCount()):
+            idx = model.index(row, self.modelColumn())
+            item_text = str(model.data(idx, Qt.DisplayRole) or "").lower()
+            matched = all(tok in item_text for tok in tokens) if tokens else True
+            view.setRowHidden(row, not matched)
+            if matched and first_visible == -1:
+                first_visible = row
+        if tokens and first_visible >= 0:
+            view.setCurrentIndex(model.index(first_visible, self.modelColumn()))
+
+    def _focus_search_box(self):
+        if self._search_edit and self._search_edit.isVisible():
+            self._search_edit.setFocus(Qt.PopupFocusReason)
+            self._search_edit.selectAll()
+
+    def _handle_search_event(self, obj, event) -> bool:
+        if self._search_edit is not None and obj == self._search_edit:
+            if event.type() == QEvent.KeyPress:
+                if event.key() in (Qt.Key_Return, Qt.Key_Enter) and self._search_single_select:
+                    view = self.view()
+                    model = self.model()
+                    cur = view.currentIndex() if view else None
+                    if cur and cur.isValid() and not view.isRowHidden(cur.row()):
+                        self.setCurrentIndex(cur.row())
+                        self.hidePopup()
+                        return True
+                    if model and view:
+                        for r in range(model.rowCount()):
+                            if not view.isRowHidden(r):
+                                self.setCurrentIndex(r)
+                                self.hidePopup()
+                                return True
+                elif event.key() == Qt.Key_Down and self.view():
+                    self.view().setFocus()
+                    return True
+                elif event.key() == Qt.Key_Escape:
+                    self.hidePopup()
+                    return True
+        return False
+
+    def showPopup(self):
+        self._setup_popup_search_bar()
+        if self._search_edit:
+            self._search_edit.blockSignals(True)
+            self._search_edit.clear()
+            self._search_edit.blockSignals(False)
+        self._filter_popup_rows("")
+        super().showPopup()
+        QTimer.singleShot(0, self._focus_search_box)
+
+    def hidePopup(self):
+        super().hidePopup()
+        if self._search_edit:
+            self._search_edit.blockSignals(True)
+            self._search_edit.clear()
+            self._search_edit.blockSignals(False)
+        self._filter_popup_rows("")
+
+
+class SearchableComboBox(_PopupSearchMixin, QComboBox):
+    """Single-select QComboBox with a live search bar inside its dropdown popup."""
+
+    def __init__(self, parent=None, placeholder: str = "🔍 Search component..."):
+        super().__init__(parent)
+        self._init_popup_search(placeholder=placeholder)
+        self._search_single_select = True
+
+    def eventFilter(self, obj, event):
+        if self._handle_search_event(obj, event):
+            return True
+        return super().eventFilter(obj, event)
+
+
+class MultiSelectSubstationCombo(_PopupSearchMixin, QComboBox):
+    """
+    Checkable Multi-Select QComboBox with live search allowing users to search and select
+    one or multiple Load Substation Buses simultaneously for Load Rejection scenarios (DYN-03..DYN-06).
     """
     selectionChanged = Signal()
 
@@ -23,10 +153,13 @@ class MultiSelectSubstationCombo(QComboBox):
         self._model = QStandardItemModel(self)
         self.setModel(self._model)
         self._substation_records = []
+        self._init_popup_search(placeholder="🔍 Search load substation...")
         self.view().viewport().installEventFilter(self)
         self.lineEdit().installEventFilter(self)
 
     def eventFilter(self, obj, event):
+        if self._handle_search_event(obj, event):
+            return True
         if obj == self.lineEdit() and event.type() == QEvent.MouseButtonRelease:
             self.showPopup()
             return True
@@ -126,10 +259,10 @@ class MultiSelectSubstationCombo(QComboBox):
             )
 
 
-class MultiSelectGeneratorCombo(QComboBox):
+class MultiSelectGeneratorCombo(_PopupSearchMixin, QComboBox):
     """
-    Checkable Multi-Select QComboBox allowing users to select one or multiple
-    SMR Generator Units (toggled on/off in With/Without SMR scenarios and selectable for DYN-01/02).
+    Checkable Multi-Select QComboBox with live search allowing users to search and select
+    one or multiple SMR Generator Units (toggled on/off in With/Without SMR scenarios and selectable for DYN-01/02).
     """
     selectionChanged = Signal()
 
@@ -140,10 +273,13 @@ class MultiSelectGeneratorCombo(QComboBox):
         self.lineEdit().setCursor(Qt.PointingHandCursor)
         self._model = QStandardItemModel(self)
         self.setModel(self._model)
+        self._init_popup_search(placeholder="🔍 Search generator...")
         self.view().viewport().installEventFilter(self)
         self.lineEdit().installEventFilter(self)
 
     def eventFilter(self, obj, event):
+        if self._handle_search_event(obj, event):
+            return True
         if obj == self.lineEdit() and event.type() == QEvent.MouseButtonRelease:
             self.showPopup()
             return True
@@ -307,7 +443,7 @@ class ScenarioPage(QScrollArea):
         box_pcc.addStretch()
         box_pcc.addWidget(self.lbl_pcc_status)
 
-        self.combo_pcc_bus = QComboBox()
+        self.combo_pcc_bus = SearchableComboBox(placeholder="🔍 Search PCC busbar...")
         self.combo_pcc_bus.setFont(QFont("Segoe UI", 10))
         self.combo_pcc_bus.setMinimumHeight(36)
         self.lbl_pcc_msg = QLabel("Status message...")
@@ -326,7 +462,7 @@ class ScenarioPage(QScrollArea):
         box_non_smr.addStretch()
         box_non_smr.addWidget(self.lbl_non_smr_status)
 
-        self.combo_non_smr = QComboBox()
+        self.combo_non_smr = SearchableComboBox(placeholder="🔍 Search non-SMR generator...")
         self.combo_non_smr.setFont(QFont("Segoe UI", 10))
         self.combo_non_smr.setMinimumHeight(36)
         self.lbl_non_smr_msg = QLabel("Status message...")
@@ -365,7 +501,7 @@ class ScenarioPage(QScrollArea):
         box_line.addStretch()
         box_line.addWidget(self.lbl_line_status)
 
-        self.combo_crit_line = QComboBox()
+        self.combo_crit_line = SearchableComboBox(placeholder="🔍 Search transmission line...")
         self.combo_crit_line.setFont(QFont("Segoe UI", 10))
         self.combo_crit_line.setMinimumHeight(36)
         self.lbl_line_msg = QLabel("Status message...")
@@ -377,7 +513,7 @@ class ScenarioPage(QScrollArea):
 
         # 5b. Second Critical Transmission Line Dropdown (for N-2 Line Trip)
         self.lbl_crit_line_2 = QLabel("5b. Second Tripped Transmission Line (Manual Selection for N-2 Line Trip):")
-        self.combo_crit_line_2 = QComboBox()
+        self.combo_crit_line_2 = SearchableComboBox(placeholder="🔍 Search second transmission line...")
         self.combo_crit_line_2.setFont(QFont("Segoe UI", 10))
         self.combo_crit_line_2.setMinimumHeight(36)
 
@@ -406,13 +542,13 @@ class ScenarioPage(QScrollArea):
         self.lbl_scen_msg.setFont(QFont("Segoe UI", 8))
 
         self.lbl_peak_scen = QLabel("Peak Load Operation Scenario (WBP / Maximum Load):")
-        self.combo_peak_scen = QComboBox()
+        self.combo_peak_scen = SearchableComboBox(placeholder="🔍 Search Peak Load scenario...")
         self.combo_peak_scen.setFont(QFont("Segoe UI", 10))
         self.combo_peak_scen.setMinimumHeight(36)
         self.combo_peak_scen.currentTextChanged.connect(self.on_scenario_dropdown_changed)
 
         self.lbl_low_scen = QLabel("Low Load Operation Scenario (LWBP / Off-Peak Load):")
-        self.combo_low_scen = QComboBox()
+        self.combo_low_scen = SearchableComboBox(placeholder="🔍 Search Low Load scenario...")
         self.combo_low_scen.setFont(QFont("Segoe UI", 10))
         self.combo_low_scen.setMinimumHeight(36)
         self.combo_low_scen.currentTextChanged.connect(self.on_scenario_dropdown_changed)
@@ -811,6 +947,8 @@ class ScenarioPage(QScrollArea):
             )
             for cb in combos:
                 cb.setStyleSheet(combo_style)
+                if hasattr(cb, "set_search_theme"):
+                    cb.set_search_theme(self.is_dark)
             spin_style_dark = "background-color: #0F172A; color: #F8FAFC; border: 1px solid #475569; border-radius: 6px; padding: 6px 12px;"
             self.spin_low_ratio.setStyleSheet(spin_style_dark)
             self.spin_sim_stop_time.setStyleSheet(spin_style_dark)
@@ -840,6 +978,8 @@ class ScenarioPage(QScrollArea):
             )
             for cb in combos:
                 cb.setStyleSheet(combo_style)
+                if hasattr(cb, "set_search_theme"):
+                    cb.set_search_theme(self.is_dark)
             spin_style_light = "background-color: #F8FAFC; color: #0F172A; border: 1px solid #CBD5E1; border-radius: 6px; padding: 6px 12px;"
             self.spin_low_ratio.setStyleSheet(spin_style_light)
             self.spin_sim_stop_time.setStyleSheet(spin_style_light)

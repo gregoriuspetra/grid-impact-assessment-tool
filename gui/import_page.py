@@ -6,6 +6,8 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushB
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 
+from gui.scenario_page import SearchableComboBox
+
 class ImportPage(QScrollArea):
     def __init__(self, connector):
         super().__init__()
@@ -73,7 +75,7 @@ class ImportPage(QScrollArea):
         self.lbl_db_title.setFont(QFont("Segoe UI", 11, QFont.Bold))
 
         db_input_box = QHBoxLayout()
-        self.combo_projects = QComboBox()
+        self.combo_projects = SearchableComboBox(placeholder="🔍 Search PowerFactory project...")
         self.combo_projects.setFont(QFont("Segoe UI", 10))
         self.combo_projects.setMinimumHeight(36)
 
@@ -147,7 +149,7 @@ class ImportPage(QScrollArea):
 
         self.lbl_poi_bus = QLabel("HV Busbar (POI):")
         self.lbl_poi_bus.setFont(QFont("Segoe UI", 9, QFont.Bold))
-        self.combo_poi_bus = QComboBox()
+        self.combo_poi_bus = SearchableComboBox(placeholder="🔍 Search HV POI busbar...")
         self.combo_poi_bus.setFont(QFont("Segoe UI", 10))
         self.combo_poi_bus.setMinimumHeight(36)
         self.combo_poi_bus.setMinimumWidth(240)
@@ -467,6 +469,8 @@ class ImportPage(QScrollArea):
             )
             self.combo_projects.setStyleSheet(combo_dark)
             self.combo_poi_bus.setStyleSheet(combo_dark)
+            self.combo_projects.set_search_theme(True)
+            self.combo_poi_bus.set_search_theme(True)
 
             self.lbl_status.setStyleSheet("color: #38BDF8; font-weight: bold;")
             self.lbl_buses.setStyleSheet("color: #F8FAFC;")
@@ -514,6 +518,8 @@ class ImportPage(QScrollArea):
             )
             self.combo_projects.setStyleSheet(combo_light)
             self.combo_poi_bus.setStyleSheet(combo_light)
+            self.combo_projects.set_search_theme(False)
+            self.combo_poi_bus.set_search_theme(False)
 
             self.lbl_status.setStyleSheet("color: #0284C7; font-weight: bold;")
             self.lbl_buses.setStyleSheet("color: #0F172A;")

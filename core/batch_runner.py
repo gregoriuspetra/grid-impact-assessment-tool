@@ -12,6 +12,7 @@ import datetime
 import numpy as np
 from typing import Dict, Any, List, Optional, Callable
 
+from core.app_paths import get_data_dir
 from core.steady_state import SteadyStateEngine
 from core.dynamic_sim import DynamicSimEngine
 from core.grid_code_rules import GridCodeChecker
@@ -45,7 +46,7 @@ class GridImpactBatchRunner:
         self.connector = connector
         self.steady_engine = SteadyStateEngine(connector)
         self.dynamic_engine = DynamicSimEngine(connector)
-        self.history_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "results_history")
+        self.history_dir = os.path.join(get_data_dir(), "results_history")
         os.makedirs(self.history_dir, exist_ok=True)
 
     def auto_detect_targets(self) -> Dict[str, str]:

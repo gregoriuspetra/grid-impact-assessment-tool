@@ -12,4 +12,7 @@ scratch/
 .venv/
 venv/
 *.env
+build/
+dist/
+*.lnk
 results_history/Assessment_39BusNewEnglandSystem_20261102_150454.json

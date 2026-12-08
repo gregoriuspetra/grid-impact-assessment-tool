@@ -5,6 +5,7 @@ import ctypes
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QPalette, QColor, QIcon
 
+from core.app_paths import get_bundle_dir
 from core.pf_connector import PowerFactoryConnector
 from gui.main_window import MainWindow
 
@@ -34,7 +35,7 @@ def main():
     app = QApplication(sys.argv)
     apply_dark_theme(app)
 
-    assets_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+    assets_dir = os.path.join(get_bundle_dir(), "assets")
     ico_path = os.path.join(assets_dir, "giat_icon.ico")
     png_path = os.path.join(assets_dir, "giat_icon.png")
     if os.path.exists(ico_path):

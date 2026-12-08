@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QFont, QPixmap, QIcon, QPalette, QColor
 
+from core.app_paths import get_bundle_dir
 from gui.import_page import ImportPage
 from gui.scenario_page import ScenarioPage
 from gui.dashboard_page import DashboardPage
@@ -20,7 +21,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("GIAT — Grid Impact Assessment Tool (UGM & PT. PLN Persero)")
         self.resize(1380, 900)
 
-        assets_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets")
+        assets_dir = os.path.join(get_bundle_dir(), "assets")
         ico_path = os.path.join(assets_dir, "giat_icon.ico")
         png_path = os.path.join(assets_dir, "giat_icon.png")
         if os.path.exists(ico_path):
@@ -68,7 +69,7 @@ class MainWindow(QMainWindow):
         logo_layout.setSpacing(20)
         logo_layout.setAlignment(Qt.AlignCenter)
 
-        assets_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets")
+        assets_dir = os.path.join(get_bundle_dir(), "assets")
         ugm_path = os.path.join(assets_dir, "ugm_logo.png")
         pln_path = os.path.join(assets_dir, "pln_logo.png")
 
