@@ -30,6 +30,52 @@ from core.steady_state import (
 logger = logging.getLogger("DynamicSimEngine")
 
 
+def _configure_cominc_step_size(inc: Any, attr_name: str, default_ms: float = 10.0) -> None:
+    """Ensure ComInc step size (dtgrd / dtemt) matches PowerFactory's active unit.
+
+    Preserves valid user-configured step sizes (> 0), but replaces missing (<= 0)
+    or stale ms-scale values (>= 1.0 when the active unit is seconds or unknown).
+    """
+    try:
+        if hasattr(inc, "HasAttribute") and not inc.HasAttribute(attr_name):
+            return
+    except Exception:
+        pass
+
+    try:
+        cur_dt = float(safe_get_attr(inc, attr_name, 0.0) or 0.0)
+        raw_unit = ""
+        try:
+            if hasattr(inc, "GetAttributeUnit"):
+                raw_unit = str(inc.GetAttributeUnit(attr_name) or "")
+        except Exception:
+            raw_unit = ""
+
+        dt_unit = raw_unit.strip().lower().strip("[]()")
+        is_ms = dt_unit in ("ms", "msec", "msecs", "millisecond", "milliseconds")
+        target_dt = float(default_ms) if is_ms else float(default_ms) / 1000.0
+
+        if cur_dt <= 0.0:
+            inc.SetAttribute(attr_name, target_dt)
+            logger.info(
+                f"ComInc.{attr_name} initialized to {target_dt} "
+                f"(unit='{raw_unit or 'unknown->s'}')"
+            )
+        elif not is_ms and cur_dt >= 1.0:
+            inc.SetAttribute(attr_name, target_dt)
+            logger.warning(
+                f"ComInc.{attr_name} was {cur_dt} with unit='{raw_unit or 'unknown->s'}'; "
+                f"corrected to {target_dt}."
+            )
+        else:
+            logger.debug(
+                f"Preserving existing ComInc.{attr_name}={cur_dt} "
+                f"(unit='{raw_unit or 'unknown'}')"
+            )
+    except Exception as ex:
+        logger.debug(f"ComInc.{attr_name} step-size check skipped: {ex}")
+
+
 def find_transient_nadir(
     t_arr,
     f_arr,
@@ -2355,21 +2401,10 @@ class DynamicSimEngine:
                     except Exception:
                         pass
 
-                # Preserve existing ComInc step size (dtgrd) if already configured (> 0);
-                # otherwise set a 10 ms default using PowerFactory's active unit ("ms" -> 10.0, "s" -> 0.01).
-                try:
-                    cur_dt = float(safe_get_attr(inc, "dtgrd", 0.0) or 0.0)
-                    if cur_dt <= 0.0:
-                        dt_unit = ""
-                        try:
-                            if hasattr(inc, "GetAttributeUnit"):
-                                dt_unit = str(inc.GetAttributeUnit("dtgrd") or "").strip().lower()
-                        except Exception:
-                            dt_unit = ""
-                        default_dt = 0.01 if dt_unit in ("s", "sec", "second", "seconds") else 10.0
-                        inc.SetAttribute("dtgrd", default_dt)
-                except Exception:
-                    pass
+                # Preserve valid ComInc step sizes; initialize or fix unit-mismatched values
+                # ("ms" -> ms value, "s" or unknown -> seconds value).
+                _configure_cominc_step_size(inc, "dtgrd", default_ms=10.0)
+                _configure_cominc_step_size(inc, "dtemt", default_ms=0.1)
 
                 for attr, val in [("tstart", 0.0), ("iopt_show", 0)]:
                     try:

@@ -1694,7 +1694,7 @@ class PowerFactoryConnector:
                 pass
 
         for cmd_name, attr_list in (
-            ("ComInc", ("p_event", "p_resvar", "iopt_sim", "iopt_net", "iopt_show", "tstart", "dtgrd")),
+            ("ComInc", ("p_event", "p_resvar", "iopt_sim", "iopt_net", "iopt_show", "tstart", "dtgrd", "dtemt")),
             ("ComSim", ("p_event", "p_resvar", "tstop")),
             ("ComLdf", ("iopt_net",)),
             ("ComShc", ("shcobj", "iopt_allbus", "iopt_shc", "iopt_mde", "iopt_asc")),
